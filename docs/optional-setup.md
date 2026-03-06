@@ -110,3 +110,29 @@ ssh -p 8022 droid@TAILNET_IP 'cat ~/openclaw-orchestrator/status.md'
 **Layer 3: Claude heartbeat** (every 30 min, AI diagnostic) — deeper analysis with remediation authority. Install with `./scripts/setup-claude-heartbeat.sh`. See **[docs/claude-gateway.md](claude-gateway.md)** → AI Heartbeat section.
 
 All systemd services also have `Restart=on-failure` (Claude Gateway) or `Restart=always` (OpenClaw) as a baseline.
+
+---
+
+## 8. Port reference
+
+All services and their ports. Internal scripts use `127.0.0.1`; reach the device from your Mac via Tailscale (`TAILNET_IP`) or LAN IP.
+
+| Service | Port | Internal URL | Tailscale URL | Notes |
+|---------|------|-------------|--------------|-------|
+| Claude Gateway | 3456 | `http://127.0.0.1:3456` | `http://TAILNET_IP:3456` | `/health`, `/metrics`, `/v1/chat/completions`, `/v1/agent` |
+| OpenClaw gateway | 18789 | `http://127.0.0.1:18789` | `http://TAILNET_IP:18789` | Mission Control UI + API |
+| llama-server (llama.cpp) | 8080 | `http://127.0.0.1:8080` | `http://TAILNET_IP:8080` | Optional; installed by `setup-llama-sve.sh` |
+| Ollama (Docker) | 11434 | `http://127.0.0.1:11434` | `http://TAILNET_IP:11434` | Optional; installed by `setup-homelab.sh` |
+| Jellyfin (Docker) | 8096 | `http://127.0.0.1:8096` | `http://TAILNET_IP:8096` | Optional; installed by `setup-homelab.sh` |
+| VM SSH | 8022 | — | `ssh -p 8022 droid@TAILNET_IP` | Or `droid@127.0.0.1` over USB |
+
+**Environment variables** that configure these:
+
+| Variable | Where used | Default |
+|----------|-----------|---------|
+| `ANTHROPIC_API_KEY` | `claude-gateway/.env` on VM | *(required — no default)* |
+| `CLAUDE_GATEWAY_PORT` | `claude-gateway/.env` on VM | `3456` |
+| `CLAUDE_MODEL` | `claude-gateway/.env` on VM | `claude-opus-4-6` |
+| `CLAUDE_GATEWAY_URL` | `openclaw-orchestrator.sh`, `claude-heartbeat.sh` on VM | `http://127.0.0.1:3456` |
+| `LOCAL_LLM_URL` | `claude-gateway/.env` on VM | *(unset — local LLM disabled)* |
+| `GATEWAY_API_KEY` | `claude-gateway/.env` on VM | *(unset — no auth required)* |
