@@ -87,7 +87,7 @@ cat > ~/.config/openclaw/config.json << 'CONFIG_EOF'
   },
   "telegram": {
     "enabled": true,
-    "botToken": "***REMOVED-TELEGRAM-TOKEN***"
+    "botToken": "REPLACE_WITH_YOUR_TELEGRAM_BOT_TOKEN"
   }
 }
 CONFIG_EOF

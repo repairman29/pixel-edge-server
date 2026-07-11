@@ -60,7 +60,7 @@ cat > ~/.config/openclaw/config.json << 'EOF'
     "model": "gemma-3b"
   },
   "telegram": {
-    "botToken": "***REMOVED-TELEGRAM-TOKEN***"
+    "botToken": "<YOUR_TELEGRAM_BOT_TOKEN>"
   }
 }
 EOF
