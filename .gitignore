@@ -55,3 +55,20 @@ session-ses_*.md
 # credential-bearing setup scripts (local shadow hash / enables ssh password auth) — review before committing
 pixel-edge-server/enable-pass.sh
 pixel-edge-server/set-passwd.sh
+
+# 2026-12-08 history purge guards: these were committed once (62 MB debug APK with the
+# Termux SSH private key inside, .dex/.so build output, per-machine IDE files, configs
+# holding bot tokens). Never again.
+*.apk
+*.dex
+*.so
+*.jks
+*.keystore
+**/build/
+**/.gradle/
+**/.idea/
+**/local.properties
+**/clawdbot-config*.json
+**/termux_key*
+**/id_ed25519*
+**/id_rsa*
