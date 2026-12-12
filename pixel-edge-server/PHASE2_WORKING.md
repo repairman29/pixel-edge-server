@@ -51,7 +51,7 @@ In Termux:
 ./pixel-agent-v2
 ```
 
-Expected: `Gateway listening on http://0.0.0.0:18789`. Leave this running.
+Expected: `Gateway listening on http://127.0.0.1:18789` (loopback only; `adb forward` reaches it). Leave this running.
 
 ---
 

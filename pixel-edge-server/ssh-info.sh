@@ -1,3 +1,4 @@
+#!/data/data/com.termux/files/usr/bin/sh
 echo "=== SSH Config ==="
 cat /data/data/com.termux/files/usr/etc/ssh/sshd_config | grep -E "^(AuthorizedKeysFile|Port)"
 

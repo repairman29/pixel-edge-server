@@ -478,3 +478,107 @@ def test_token_compare_uses_hmac_compare_digest():
     assert mod.token_matches("Bearer abd", "abc") is False
     assert mod.token_matches("Bearer abc", "") is False
     assert mod.token_matches(None, "abc") is False
+
+
+# --- reliability: stalled clients, short bodies, IPv6 bind -------------------
+
+import socket  # noqa: E402
+import time  # noqa: E402
+
+
+def _open_partial(port, payload):
+    s = socket.create_connection(("127.0.0.1", port), timeout=10)
+    s.sendall(payload)
+    return s
+
+
+def _wait_closed(s, limit=5.0):
+    """Seconds until the server closes the socket (recv -> b"" or reset), or None."""
+    start = time.monotonic()
+    s.settimeout(limit)
+    try:
+        while True:
+            chunk = s.recv(4096)
+            if not chunk:
+                return time.monotonic() - start
+    except (ConnectionResetError, BrokenPipeError):
+        return time.monotonic() - start
+    except socket.timeout:
+        return None
+    finally:
+        s.close()
+
+
+def test_stalled_headers_are_dropped_after_timeout(gw):
+    # Regression: no socket timeout, so a client that never finished its headers pinned a
+    # handler thread forever.
+    gw.mod.GatewayHandler.timeout = 0.5
+    s = _open_partial(gw.port, f"GET /health HTTP/1.1\r\nHost: 127.0.0.1:{gw.port}\r\n".encode())
+    waited = _wait_closed(s)
+    assert waited is not None and waited < 4
+
+
+def test_stalled_body_is_dropped_after_timeout(gw):
+    gw.mod.GatewayHandler.timeout = 0.5
+    head = (f"POST /chat HTTP/1.1\r\nHost: 127.0.0.1:{gw.port}\r\nContent-Type: application/json\r\n"
+            f"Content-Length: 100000\r\n\r\n{{").encode()
+    s = _open_partial(gw.port, head)
+    waited = _wait_closed(s)
+    assert waited is not None and waited < 4
+    assert gw.fake.calls == []
+
+
+def test_body_shorter_than_content_length_is_400(gw):
+    # Regression: a truncated request whose prefix happened to be valid JSON was acted on
+    # (here: an SMS sent) even though the client never sent the body it declared.
+    head = (f"POST /actuate/sms HTTP/1.1\r\nHost: 127.0.0.1:{gw.port}\r\nContent-Type: application/json\r\n"
+            f"Content-Length: 500\r\n\r\n{{\"to\": \"5551234\", \"message\": \"hi\"}}").encode()
+    s = _open_partial(gw.port, head)
+    s.shutdown(socket.SHUT_WR)
+    s.settimeout(5)
+    data = b""
+    while True:
+        chunk = s.recv(4096)
+        if not chunk:
+            break
+        data += chunk
+    s.close()
+    assert data.startswith(b"HTTP/1.0 400") or data.startswith(b"HTTP/1.1 400")
+    assert sms_calls(gw.fake) == []
+
+
+def test_default_timeout_is_set():
+    mod = load_module()
+    assert mod.GatewayHandler.timeout == 30.0
+
+
+def _ipv6_loopback_available():
+    if not socket.has_ipv6:
+        return False
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:
+            s.bind(("::1", 0))
+        return True
+    except OSError:
+        return False
+
+
+@pytest.mark.skipif(not _ipv6_loopback_available(), reason="no IPv6 loopback in this sandbox")
+@pytest.mark.parametrize("host", ["::1", "[::1]"])
+def test_ipv6_bind_works(gw, host):
+    # Regression: the stock AF_INET server crashed on BIND_HOST=::1.
+    httpd = gw.mod.make_server(host, 0)
+    port = httpd.server_address[1]
+    t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+    t.start()
+    try:
+        conn = http.client.HTTPConnection("::1", port, timeout=5)
+        conn.putrequest("GET", "/health", skip_host=True)
+        conn.putheader("Host", f"[::1]:{port}")
+        conn.endheaders()
+        resp = conn.getresponse()
+        assert resp.status == 200
+        conn.close()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

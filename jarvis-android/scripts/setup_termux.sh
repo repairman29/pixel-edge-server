@@ -1,6 +1,6 @@
 #!/bin/bash
 # Setup script for Jarvis-Termux integration
-# Run this in Termux: bash setup_jarvis_bridge.sh
+# Run this in Termux: bash setup_termux.sh
 
 echo "================================"
 echo "Jarvis-Termux Bridge Setup"

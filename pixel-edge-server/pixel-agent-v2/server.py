@@ -46,9 +46,13 @@ Security contract (phone-side version of the Froogle local-daemon contract)
   8. SMS sends are rate limited (SMS_RATE_PER_MIN, default 10, 0 disables).
   9. Never report success for a failed action (torch / vibrate used to ignore the exit code).
 
+  10. Every connection has a socket timeout (GATEWAY_TIMEOUT seconds, default 30). Without it a
+      client that opened a connection and never finished its request held a handler thread
+      forever; enough of them exhaust threads/memory on the phone.
+
 Env: PORT, BIND_HOST, REFLEXIVE_URL, GATEWAY_TOKEN, GATEWAY_TOKEN_FILE, GATEWAY_ALLOWED_HOSTS,
-     GATEWAY_ALLOWED_ORIGINS, GATEWAY_MAX_BODY, INBOUND_SYNC_URL, CAMERA_DIRS, SMS_MAX_LEN,
-     SMS_RATE_PER_MIN, GATEWAY_WAKELOCK (default 1).
+     GATEWAY_ALLOWED_ORIGINS, GATEWAY_MAX_BODY, GATEWAY_TIMEOUT, INBOUND_SYNC_URL, CAMERA_DIRS,
+     SMS_MAX_LEN, SMS_RATE_PER_MIN, GATEWAY_WAKELOCK (default 1).
 """
 
 import hmac
@@ -57,6 +61,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -71,6 +76,8 @@ INBOUND_SYNC_URL = os.environ.get("INBOUND_SYNC_URL", "http://127.0.0.1:8795/inc
 MAX_BODY = int(os.environ.get("GATEWAY_MAX_BODY", str(1024 * 1024)))
 SMS_MAX_LEN = int(os.environ.get("SMS_MAX_LEN", "1600"))
 SMS_RATE_PER_MIN = int(os.environ.get("SMS_RATE_PER_MIN", "10"))
+# Per-connection socket timeout (seconds). Applies to reading the request line, headers, body.
+REQUEST_TIMEOUT = float(os.environ.get("GATEWAY_TIMEOUT", "30"))
 START_TIME = time.time()
 
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
@@ -390,6 +397,8 @@ SMS_LIMITER = RateLimiter(SMS_RATE_PER_MIN)
 class GatewayHandler(http.server.BaseHTTPRequestHandler):
     server_version = "pixel-agent-v2"
     sys_version = ""
+    # StreamRequestHandler applies this as the socket timeout, so a stalled client is dropped.
+    timeout = REQUEST_TIMEOUT
 
     def _send_json(self, status_code, data):
         body = json.dumps(data, indent=2).encode("utf-8")
@@ -415,7 +424,7 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
         bound, port = self.server.server_address[:2]
         allowed = {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
         if bound and not is_loopback(bound) and bound not in ("0.0.0.0", "::"):
-            allowed.add(f"{bound}:{port}")
+            allowed.add(f"[{bound}]:{port}" if ":" in bound else f"{bound}:{port}")
         allowed.update(h.lower() for h in _csv_env("GATEWAY_ALLOWED_HOSTS"))
         return allowed
 
@@ -457,7 +466,16 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
         if length > MAX_BODY:
             self._send_json(413, {"status": "error", "error": f"body larger than {MAX_BODY} bytes"})
             return False, None
-        data = self.rfile.read(length) if length else b""
+        try:
+            data = self.rfile.read(length) if length else b""
+        except (socket.timeout, TimeoutError, ConnectionError):
+            # Client stalled or vanished mid-body: drop the connection, free the thread.
+            self.close_connection = True
+            return False, None
+        if len(data) < length:
+            self.close_connection = True
+            self._send_json(400, {"status": "error", "error": "body shorter than Content-Length"})
+            return False, None
         if not data.strip():
             return True, {}
         try:
@@ -671,8 +689,22 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
         sys.stderr.flush()
 
 
+class GatewayServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+
+
+class GatewayServer6(GatewayServer):
+    address_family = socket.AF_INET6
+
+
 def make_server(host=None, port=None):
-    return http.server.ThreadingHTTPServer((host or BIND_HOST, PORT if port is None else port), GatewayHandler)
+    """Bind host (default BIND_HOST). An IPv6 literal such as ::1 or [::1] gets an AF_INET6
+    socket; the stock server is AF_INET only and crashed on BIND_HOST=::1."""
+    host = (host or BIND_HOST).strip()
+    port = PORT if port is None else port
+    if ":" in host:
+        return GatewayServer6((host.strip("[]"), port), GatewayHandler)
+    return GatewayServer((host, port), GatewayHandler)
 
 
 def main():
