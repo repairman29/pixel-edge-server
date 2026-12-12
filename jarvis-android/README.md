@@ -2,6 +2,10 @@
 
 A fully autonomous AI assistant running on Google Pixel 8 Pro using on-device LLM (Gemma 3B) with Telegram integration and Termux bridge for full Linux command execution.
 
+> **New here?** Read [ARCHITECTURE.md](ARCHITECTURE.md) first: components, ports,
+> gateway reconnect and offline fallback, health diagnostics, security model, and how
+> to run the unit tests.
+
 ## Architecture
 
 ```
@@ -33,7 +37,9 @@ saved in the app's private storage and used on every start (including after rebo
   `Authorization: Bearer <token>` on every gateway request; a wrong or missing token shows as
   an HTTP 401 message telling you to paste it.
 
-Unit tests for the URL/token handling (`GatewayConfig.kt`) are in `app/src/test/`; CI runs them.
+Unit tests for the URL/token handling (`GatewayConfig.kt`, `GatewayClient.kt`) are in
+`app/src/test/`. CI runs every app unit test with `scripts/run-jvm-unit-tests.sh`, which needs
+only a JDK (no Android SDK or Gradle).
 
 ## Components
 
@@ -105,6 +111,10 @@ python3 ~/jarvis_bridge.py
 
 ### Telegram Commands
 
+Device commands (everything starting with `!`) only work for Telegram users listed in
+`jarvis.telegramAllowedUsers` (in `local.properties`). With no allowlist they're refused.
+See [ARCHITECTURE.md](ARCHITECTURE.md#security-model).
+
 | Command | Description | Example |
 |---------|-------------|---------|
 | `!shell <cmd>` | Execute shell command | `!shell ls -la /sdcard` |
@@ -116,11 +126,13 @@ python3 ~/jarvis_bridge.py
 | `/status` | Check Jarvis status | `/status` |
 | `/model` | Check model status | `/model` |
 
-### HTTP API (Port 9090)
+### HTTP API (Port 9090, loopback only)
+
+Listens on `127.0.0.1`. From a computer, `adb forward tcp:9090 tcp:9090` first.
 
 ```bash
-# Status
-curl http://localhost:9090/status
+# Health + diagnostics (gateway state, active backend, "degraded" flag)
+curl http://localhost:9090/status     # same as /health
 
 # Inference
 curl -X POST http://localhost:9090/infer \
@@ -172,6 +184,9 @@ ssh -p 8022 -i ~/.ssh/termux_pixel termux@127.0.0.1 'ls -la /sdcard'
 cd jarvis-android/
 export JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
 ./gradlew assembleDebug
+
+# JVM unit tests (no device needed)
+./gradlew testDebugUnitTest
 ```
 
 ### Key Files
@@ -253,7 +268,9 @@ ssh -p 8022 termux@127.0.0.1 'tail -20 /sdcard/jarvis/bridge.log'
 - No password authentication (key-based only)
 - Termux runs as non-root user
 - All file access via `/sdcard/` (shared storage)
-- Telegram bot token in code (for development)
+- Telegram bot token, gateway API key and Telegram allowlist come from `local.properties` (gitignored), never from code
+- Telegram device commands require `jarvis.telegramAllowedUsers`; the bot token is never logged
+- HTTP API binds `127.0.0.1`; `JarvisService` is not exported to other apps
 
 ## License
 

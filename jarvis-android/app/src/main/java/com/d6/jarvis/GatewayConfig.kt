@@ -77,7 +77,7 @@ object GatewayConfig {
 
     /** Human-readable explanation for a gateway HTTP error status. */
     fun describeHttpError(code: Int, message: String): String = when (code) {
-        401 -> "HTTP 401: gateway rejected the token. Paste the output of " +
+        401 -> "HTTP 401: gateway rejected the credentials (token). Paste the output of " +
             "`cat ~/.config/pixel-gateway/token` (Termux) into GATEWAY TOKEN and restart Jarvis."
         403 -> "HTTP 403: gateway refused the request (Host/Origin check). Use a 127.0.0.1 URL."
         else -> "HTTP $code: $message"

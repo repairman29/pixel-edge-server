@@ -11,16 +11,20 @@ import java.util.concurrent.TimeUnit
 /**
  * Telegram bot using long polling.
  *
- * When a message arrives, [onMessage] is called with (chatId, text).
- * Whatever string it returns is sent back to the user.
+ * When a message arrives, [onMessage] is called with (chatId, senderUserId, text).
+ * Whatever string it returns is sent back to the user. Senders for which
+ * [isAllowedSender] returns false are ignored silently (no typing, no reply).
+ *
+ * The bot token is part of every Telegram API URL, so URLs are never logged.
  *
  * Usage:
- *   val bot = TelegramBot(token) { chatId, text -> llm.generate(text) }
+ *   val bot = TelegramBot(token) { chatId, userId, text -> llm.generate(text) }
  *   bot.start(serviceCoroutineScope)
  */
 class TelegramBot(
     private val token: String,
-    private val onMessage: suspend (chatId: Long, text: String) -> String
+    private val isAllowedSender: (userId: Long?) -> Boolean = { true },
+    private val onMessage: suspend (chatId: Long, userId: Long?, text: String) -> String
 ) {
 
     companion object {
@@ -30,11 +34,11 @@ class TelegramBot(
         private const val CONFLICT_BACKOFF_MS = 45_000L  // 45 seconds for 409 errors
     }
 
+    /** Another client is long-polling the same token (HTTP 409). */
+    class ConflictException(message: String) : Exception(message)
+
+    // Contains the bot token: never log this.
     private val baseUrl = "https://api.telegram.org/bot$token"
-    
-    init {
-        Log.d(TAG, "Bot initialized with baseUrl: $baseUrl")
-    }
 
     // Separate client with long read timeout for polling
     private val pollClient = OkHttpClient.Builder()
@@ -78,6 +82,11 @@ class TelegramBot(
                     }
                 } catch (e: CancellationException) {
                     throw e
+                } catch (e: ConflictException) {
+                    // Usually the OpenClaw gateway or pixel-agent polling the same token.
+                    lastError = e.message
+                    Log.w(TAG, "${e.message}; backing off ${CONFLICT_BACKOFF_MS / 1000}s")
+                    delay(CONFLICT_BACKOFF_MS)
                 } catch (e: Exception) {
                     lastError = e.message
                     Log.e(TAG, "Polling error: ${e.message}")
@@ -102,11 +111,15 @@ class TelegramBot(
         val url = "$baseUrl/getUpdates?offset=$offset&timeout=$POLL_TIMEOUT_SEC&allowed_updates=[\"message\"]"
         val request = Request.Builder().url(url).build()
 
-        val response = pollClient.newCall(request).execute()
-        val body = response.body?.string()
+        val (code, body) = pollClient.newCall(request).execute().use { response ->
+            response.code to response.body?.string()
+        }
 
-        if (!response.isSuccessful || body == null) {
-            throw Exception("getUpdates failed: ${response.code}")
+        if (code == 409) {
+            throw ConflictException("getUpdates conflict (409): another client is polling this bot token")
+        }
+        if (code !in 200..299 || body == null) {
+            throw Exception("getUpdates failed: $code")
         }
 
         val json = JSONObject(body)
@@ -125,24 +138,32 @@ class TelegramBot(
         val message = update.optJSONObject("message") ?: return
         val chatId = message.getJSONObject("chat").getLong("id")
         val text = message.optString("text", "").trim()
-        val userName = message.optJSONObject("from")?.optString("first_name", "user") ?: "user"
+        val from = message.optJSONObject("from")
+        val userId = from?.optLong("id")?.takeIf { from.has("id") }
 
         if (text.isEmpty()) return
 
-        Log.d(TAG, "Message from $userName ($chatId): $text")
+        if (!isAllowedSender(userId)) {
+            Log.w(TAG, "Ignoring message from non-allowlisted user=$userId chat=$chatId")
+            return
+        }
+
+        Log.d(TAG, "Message from user=$userId chat=$chatId (${text.length} chars)")
 
         scope.launch(Dispatchers.IO) {
             // Send typing indicator
             sendChatAction(chatId, "typing")
 
             val reply = try {
-                onMessage(chatId, text)
+                onMessage(chatId, userId, text)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.e(TAG, "onMessage error", e)
                 "Sorry, I hit an error: ${e.message}"
             }
 
-            Log.d(TAG, "Sending reply to $chatId: ${reply.take(50)}...")
+            Log.d(TAG, "Sending reply to $chatId (${reply.length} chars)")
             sendMessage(chatId, reply)
         }
     }
@@ -160,11 +181,8 @@ class TelegramBot(
             put("parse_mode", "Markdown")
         }.toString().toRequestBody("application/json".toMediaType())
 
-        val requestUrl = "$baseUrl/sendMessage"
-        Log.d(TAG, "Sending message to: $requestUrl")
-        
         val request = Request.Builder()
-            .url(requestUrl)
+            .url("$baseUrl/sendMessage")
             .post(body)
             .build()
 
@@ -217,8 +235,7 @@ class TelegramBot(
     fun getBotInfo(): String? {
         return try {
             val request = Request.Builder().url("$baseUrl/getMe").build()
-            val response = sendClient.newCall(request).execute()
-            val body = response.body?.string() ?: return null
+            val body = sendClient.newCall(request).execute().use { it.body?.string() } ?: return null
             val json = JSONObject(body)
             if (json.getBoolean("ok")) {
                 val result = json.getJSONObject("result")
