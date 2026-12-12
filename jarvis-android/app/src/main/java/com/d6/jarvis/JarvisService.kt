@@ -14,7 +14,8 @@ import kotlinx.coroutines.*
  * The heart of everything.
  *
  * Foreground service that:
- *  1. Connects to OpenClaw Gateway in Termux (port 18789)
+ *  1. Connects to OpenClaw Gateway in Termux (port 18789) and keeps probing it
+ *     (see [GatewayHealthMonitor]) so it reconnects when the gateway restarts
  *  2. Falls back to local MediaPipe LLM if gateway unavailable
  *  3. Starts the HTTP API server (port 9090)
  *  4. Starts Telegram bot long polling
@@ -35,6 +36,7 @@ class JarvisService : Service() {
         private const val HTTP_PORT = 9090
         private const val GATEWAY_URL = "http://127.0.0.1:18789"
         private val GATEWAY_API_KEY = BuildConfig.GATEWAY_API_KEY
+        private val TELEGRAM_ACCESS = TelegramAccess.parse(BuildConfig.TELEGRAM_ALLOWED_USERS)
 
         const val EXTRA_TOKEN = "telegram_token"
         const val EXTRA_MODEL_PATH = "model_path"
@@ -80,11 +82,15 @@ class JarvisService : Service() {
     private var telegramBot: TelegramBot? = null
     private var wakeLock: PowerManager.WakeLock? = null
 
+    /** User preference (`!use gateway` / `!use local`). Live availability is gatewayClient.isAvailable. */
     @Volatile
-    private var useGateway = true
+    private var preferGateway = true
 
     @Volatile
     private var availableTools: List<Map<String, Any>> = emptyList()
+
+    private var gatewayMonitorJob: Job? = null
+    private val startedAtMs = System.currentTimeMillis()
 
     // ------------------------------------------------------------------
     // Lifecycle
@@ -97,6 +103,7 @@ class JarvisService : Service() {
         // Initialize components
         toolExecutor = ToolExecutor(applicationContext)
         gatewayClient = GatewayClient(GATEWAY_URL, toolExecutor, GATEWAY_API_KEY)
+        availableTools = gatewayClient.getTools()
         llmEngine = LlmEngine(applicationContext)
         termuxBridge = TermuxBridge(applicationContext)
         termuxIntegration = TermuxIntegration(applicationContext)
@@ -146,16 +153,12 @@ class JarvisService : Service() {
         
         if (gatewayAvailable) {
             broadcast("✓ Gateway connected (OpenClaw)")
-            useGateway = true
-            
-            // Get available tools (Android-side tools exposed to the gateway)
-            availableTools = gatewayClient.getTools()
             broadcast("✓ Loaded ${availableTools.size} tools")
         } else {
-            broadcast("⚠️ Gateway unavailable - JARVIS needs OpenClaw gateway running on port 18789")
+            broadcast("⚠️ Gateway unavailable - JARVIS needs OpenClaw gateway running on port 18789 (retrying in background)")
             updateNotification("⚠️ Waiting for OpenClaw gateway…")
-            useGateway = false
         }
+        startGatewayMonitor(gatewayAvailable)
 
         // 2. Load local LLM as fallback (disabled to prevent crashes; use "!use local" in Telegram to load on demand)
         // if (!useGateway) {
@@ -172,7 +175,7 @@ class JarvisService : Service() {
 
         // 3. Start HTTP server (with /load-model so you can trigger model load without Telegram)
         try {
-            httpServer = HttpApiServer(HTTP_PORT, llmEngine) {
+            httpServer = HttpApiServer(HTTP_PORT, llmEngine, diagnostics = ::diagnostics) {
                 serviceScope.launch {
                     broadcast("Loading local LLM (via /load-model)…")
                     try {
@@ -193,18 +196,22 @@ class JarvisService : Service() {
         }
 
         // 4. Start Telegram bot (skip if gateway is handling Telegram)
-        if (telegramToken.isNotBlank() && !useGateway) {
+        if (telegramToken.isNotBlank() && !gatewayAvailable) {
+            if (!TELEGRAM_ACCESS.isConfigured) {
+                broadcast("⚠️ jarvis.telegramAllowedUsers not set: device commands (!shell, !exec, …) are disabled over Telegram")
+            }
             try {
                 val bot = TelegramBot(
                     token = telegramToken,
-                    onMessage = { chatId, text -> handleMessage(chatId, text) }
+                    isAllowedSender = TELEGRAM_ACCESS::mayChat,
+                    onMessage = { chatId, userId, text -> handleMessage(chatId, userId, text) }
                 )
                 bot.start(serviceScope)
 
                 val botName = withContext(Dispatchers.IO) { bot.getBotInfo() }
                 telegramBot = bot
 
-                val backend = if (useGateway) "OpenClaw Gateway" else "Local NPU"
+                val backend = if (gatewayClient.isAvailable) "OpenClaw Gateway" else "Local NPU"
                 val status = "Telegram ${botName ?: "connected"} ✓ ($backend)"
                 broadcast(status)
                 updateNotification("🟢 Running — $status")
@@ -215,7 +222,7 @@ class JarvisService : Service() {
                 broadcast("Telegram error: ${e.message}")
                 updateNotification("⚠️ Running (Telegram error)")
             }
-        } else if (useGateway) {
+        } else if (gatewayAvailable) {
             broadcast("Gateway connected — Telegram handled by OpenClaw")
             updateNotification("🟢 Running — Gateway (Telegram via OpenClaw)")
         } else {
@@ -225,16 +232,78 @@ class JarvisService : Service() {
     }
 
     // ------------------------------------------------------------------
+    // Gateway reconnect loop
+    // ------------------------------------------------------------------
+
+    /** Last gateway state shown to the user; the monitor only announces changes. */
+    @Volatile
+    private var lastAnnouncedGateway: Boolean? = null
+
+    private fun startGatewayMonitor(initiallyAvailable: Boolean) {
+        gatewayMonitorJob?.cancel()
+        lastAnnouncedGateway = initiallyAvailable
+        val monitor = GatewayHealthMonitor(
+            probe = { gatewayClient.checkHealth() },
+            onChange = { available -> onGatewayAvailabilityChanged(available) }
+        )
+        gatewayMonitorJob = serviceScope.launch {
+            // The boot probe just ran; give the gateway a moment before re-probing.
+            delay(if (initiallyAvailable) 30_000L else 2_000L)
+            monitor.run()
+        }
+    }
+
+    private fun onGatewayAvailabilityChanged(available: Boolean) {
+        if (lastAnnouncedGateway == available) return
+        lastAnnouncedGateway = available
+        if (available) {
+            Log.i(TAG, "gateway_state=up url=$GATEWAY_URL")
+            broadcast("✓ Gateway reconnected (OpenClaw)")
+            updateNotification("🟢 Running — Gateway reconnected")
+        } else {
+            Log.w(TAG, "gateway_state=down url=$GATEWAY_URL error=${gatewayClient.lastError}")
+            broadcast("⚠️ Gateway offline — using local fallback when loaded, retrying in background")
+            updateNotification("⚠️ Gateway offline — retrying…")
+        }
+    }
+
+    /** Structured health snapshot for GET /health and /status. Contains no secrets. */
+    private fun diagnostics(): org.json.JSONObject = org.json.JSONObject().apply {
+        put("uptime_ms", System.currentTimeMillis() - startedAtMs)
+        put("prefer_gateway", preferGateway)
+        put(
+            "active_backend",
+            BackendRouter.choose(preferGateway, gatewayClient.isAvailable, llmEngine.isReady).name.lowercase()
+        )
+        put("gateway", gatewayClient.diagnostics())
+        put("telegram", org.json.JSONObject().apply {
+            put("running", telegramBot?.isRunning == true)
+            put("last_error", telegramBot?.lastError ?: org.json.JSONObject.NULL)
+            put("allowlist_configured", TELEGRAM_ACCESS.isConfigured)
+        })
+    }
+
+    // ------------------------------------------------------------------
     // Message handler — called for every Telegram message
     // ------------------------------------------------------------------
 
-    private suspend fun handleMessage(chatId: Long, text: String): String {
-        Log.d(TAG, "Handling message: $text")
+    private suspend fun handleMessage(chatId: Long, userId: Long?, text: String): String {
+        Log.d(TAG, "Handling message from user=$userId (${text.length} chars)")
+
+        val trusted = TELEGRAM_ACCESS.mayControlDevice(userId)
+        if (TelegramAccess.isPrivileged(text) && !trusted) {
+            return if (TELEGRAM_ACCESS.isConfigured) {
+                "⛔ Not allowed."
+            } else {
+                "⛔ Device commands are disabled until an allowlist is configured.\n" +
+                    "Set jarvis.telegramAllowedUsers=<your Telegram user id> in local.properties and rebuild."
+            }
+        }
 
         // Built-in commands
         return when {
             text.startsWith("/start") -> {
-                val backend = if (useGateway) "OpenClaw Gateway (InferrLM)" else "Pixel NPU"
+                val backend = if (gatewayClient.isAvailable) "OpenClaw Gateway (InferrLM)" else "Pixel NPU"
                 "👋 Jarvis online using $backend.\n\nAvailable commands:\n" +
                 "/status - System status\n" +
                 "/model - Model info\n" +
@@ -245,8 +314,8 @@ class JarvisService : Service() {
             }
             text.startsWith("/status") -> buildStatusMessage()
             text.startsWith("/model") -> {
-                if (useGateway) "Using OpenClaw Gateway - no local model needed"
-                else if (llmEngine.isReady) llmEngine.getStatus()
+                if (llmEngine.isReady) llmEngine.getStatus()
+                else if (gatewayClient.isAvailable) "Using OpenClaw Gateway - no local model loaded"
                 else "Model not loaded. Error: ${llmEngine.loadError}"
             }
             text.startsWith("/gateway") -> {
@@ -258,11 +327,16 @@ class JarvisService : Service() {
                     append("URL: $GATEWAY_URL\n")
                     append("Available: ${if (available) "✓" else "✗"}\n")
                     append("Tools loaded: $tools\n")
-                    append("Active mode: ${if (useGateway) "Gateway" else "Local LLM"}\n")
+                    append("Preferred mode: ${if (preferGateway) "Gateway" else "Local LLM"}\n")
+                    gatewayClient.lastLatencyMs?.let { append("Latency: ${it}ms\n") }
+                    if (gatewayClient.consecutiveFailures > 0) {
+                        append("Consecutive failures: ${gatewayClient.consecutiveFailures}\n")
+                    }
+                    gatewayClient.lastError?.let { append("Last error: $it\n") }
                 }
             }
             text.equals("!use gateway", ignoreCase = true) -> {
-                useGateway = true
+                preferGateway = true
                 serviceScope.launch {
                     val available = gatewayClient.checkHealth()
                     broadcast(if (available) "✓ Switched to Gateway mode" else "⚠️ Gateway unavailable, staying local")
@@ -270,7 +344,7 @@ class JarvisService : Service() {
                 "Switching to Gateway mode..."
             }
             text.equals("!use local", ignoreCase = true) -> {
-                useGateway = false
+                preferGateway = false
                 if (!llmEngine.isReady) {
                     serviceScope.launch {
                         broadcast("Loading local LLM...")
@@ -325,38 +399,42 @@ class JarvisService : Service() {
                 val scriptPath = text.removePrefix("!exec ")
                 termuxBridge.runScript(scriptPath)
             }
-            // Gateway chat - process through OpenClaw
-            else -> {
-                if (useGateway && gatewayClient.isAvailable) {
-                    // Send to gateway for full tool capabilities
-                    val messages = listOf(
-                        mapOf("role" to "system", "content" to buildSystemPrompt()),
-                        mapOf("role" to "user", "content" to text)
-                    )
-                    
-                    try {
-                        gatewayClient.chat(messages, availableTools)
-                    } catch (e: Exception) {
-                        Log.e(TAG, "Gateway chat failed", e)
-                        "[Gateway error: ${e.message}]"
-                    }
-                } else if (llmEngine.isReady) {
-                    // Fallback to local LLM
-                    val messages = listOf(
-                        "system" to buildSystemPrompt(),
-                        "user" to text
-                    )
-                    val prompt = llmEngine.buildChatPrompt(messages)
-                    llmEngine.generate(prompt)
-                } else {
-                    "Error: No LLM available. Try '!use local' or '!use gateway'"
-                }
-            }
+            // Chat - gateway when up, local LLM otherwise
+            else -> chat(text, allowTools = trusted)
         }
     }
 
-    private fun buildSystemPrompt(): String {
-        val tools = availableTools.joinToString(", ") { 
+    /**
+     * Routes a chat message to the gateway or the local model. If the gateway
+     * drops mid-request, falls back to the local model instead of returning an error.
+     * Untrusted senders get no tools: the gateway's tool loop can run shell commands.
+     */
+    private suspend fun chat(text: String, allowTools: Boolean): String {
+        when (BackendRouter.choose(preferGateway, gatewayClient.isAvailable, llmEngine.isReady)) {
+            BackendRouter.Backend.GATEWAY -> {
+                val messages = listOf(
+                    mapOf("role" to "system", "content" to buildSystemPrompt(allowTools)),
+                    mapOf("role" to "user", "content" to text)
+                )
+                try {
+                    return gatewayClient.chat(messages, if (allowTools) availableTools else null)
+                } catch (e: GatewayUnavailableException) {
+                    Log.w(TAG, "Gateway dropped mid-chat, falling back: ${e.message}")
+                    if (!llmEngine.isReady) return BackendRouter.unavailableMessage(preferGateway)
+                }
+            }
+            BackendRouter.Backend.LOCAL -> Unit
+            BackendRouter.Backend.NONE -> return BackendRouter.unavailableMessage(preferGateway)
+        }
+
+        val prompt = llmEngine.buildChatPrompt(
+            listOf("system" to buildSystemPrompt(allowTools = false), "user" to text)
+        )
+        return llmEngine.generate(prompt)
+    }
+
+    private fun buildSystemPrompt(allowTools: Boolean = true): String {
+        val tools = if (!allowTools) "none" else availableTools.joinToString(", ") {
             (it["function"] as? Map<*, *>)?.get("name")?.toString() ?: "unknown"
         }
         
@@ -375,12 +453,16 @@ class JarvisService : Service() {
         sb.append("🔗 Gateway: ${if (gatewayClient.isAvailable) "✓ Connected" else "✗ Unavailable"}\n")
         if (gatewayClient.isAvailable) {
             sb.append("   Tools: ${availableTools.size}\n")
+        } else {
+            gatewayClient.lastError?.let { sb.append("   Last error: $it\n") }
         }
         
         sb.append("🧠 Local LLM: ${if (llmEngine.isReady) llmEngine.getStatus() else "Not loaded"}\n")
-        sb.append("   Mode: ${if (useGateway) "Gateway (OpenClaw)" else "Local NPU"}\n")
-        sb.append("🌐 HTTP: ${if (httpServer != null) "Port $HTTP_PORT ✓" else "Not running"}\n")
+        sb.append("   Preferred: ${if (preferGateway) "Gateway (OpenClaw)" else "Local NPU"}\n")
+        sb.append("   Active: ${BackendRouter.choose(preferGateway, gatewayClient.isAvailable, llmEngine.isReady).name.lowercase()}\n")
+        sb.append("🌐 HTTP: ${if (httpServer != null) "127.0.0.1:$HTTP_PORT ✓" else "Not running"}\n")
         sb.append("📨 Telegram: ${if (telegramBot?.isRunning == true) "Connected ✓" else "Not connected"}\n")
+        if (!TELEGRAM_ACCESS.isConfigured) sb.append("   ⚠️ No allowlist: device commands disabled\n")
         
         if (llmEngine.loadError != null) sb.append("❌ Local LLM Error: ${llmEngine.loadError}\n")
         
@@ -398,6 +480,7 @@ class JarvisService : Service() {
 
     private fun shutdown() {
         Log.d(TAG, "Shutting down")
+        gatewayMonitorJob?.cancel()
         telegramBot?.stop()
         httpServer?.stop()
         llmEngine.shutdown()
