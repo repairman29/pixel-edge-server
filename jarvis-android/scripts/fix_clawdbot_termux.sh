@@ -1,5 +1,6 @@
 #!/data/data/com.termux/files/usr/bin/sh
 # Fix Clawdbot on Android using Termux API approach
+# Usage: sh fix_clawdbot_termux.sh [TELEGRAM_PAIRING_CODE]
 
 echo "Fixing Clawdbot for Android with Termux API..."
 
@@ -76,4 +77,8 @@ clawdbot --version 2>&1 && echo "✓ Clawdbot is working!" || echo "✗ Still ha
 
 echo ""
 echo "Attempting to approve pairing..."
-clawdbot pairing approve telegram <PAIRING_CODE> 2>&1 | head -10
+if [ -n "$1" ]; then
+  clawdbot pairing approve telegram "$1" 2>&1 | head -10
+else
+  echo "Skipping pairing: re-run with the Telegram pairing code as the first argument."
+fi
