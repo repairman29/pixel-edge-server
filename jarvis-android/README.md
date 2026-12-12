@@ -128,7 +128,10 @@ See [ARCHITECTURE.md](ARCHITECTURE.md#security-model).
 
 ### HTTP API (Port 9090, loopback only)
 
-Listens on `127.0.0.1`. From a computer, `adb forward tcp:9090 tcp:9090` first.
+Listens on `127.0.0.1`. From a computer, `adb forward tcp:9090 tcp:9090` first. Requests must
+use a loopback `Host`, carry no cross-site `Origin`, and send JSON bodies (see ARCHITECTURE.md,
+"Local API guard"). Load the model with `curl -X POST http://localhost:9090/load-model`.
+Busy model: `503` + `Retry-After`. Generation over 90 s: `504`.
 
 ```bash
 # Health + diagnostics (gateway state, active backend, "degraded" flag,

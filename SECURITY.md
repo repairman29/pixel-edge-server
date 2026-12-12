@@ -128,7 +128,6 @@ LAN-exposed until they are fixed:
 
 | Location | Binding | Risk |
 | --- | --- | --- |
-| `jarvis-android/.../HttpApiServer.kt` | NanoHTTPD on `0.0.0.0:9090`, no auth | Anyone on the LAN can run inference or trigger `/load-model` |
 | `pixel-jarvis-autoboot.sh` | writes `gateway.bind = "lan"` into `~/.clawdbot/clawdbot.json` and exports `BIND_LAN=1` | OpenClaw/clawdbot gateway on `:18789` is reachable from the LAN |
 | `setup-resilient-jarvy.sh`, `jarvy-health-check.sh`, `start-chroot-master.sh` | `--bind lan` on `:18790` | Same |
 | `start-gateway-debug.sh`, `start-gateway-native.sh`, `fix-gateway.sh`, `debug-gateway.sh`, `emergency-fix.sh` | `BIND_LAN=1` | Same |

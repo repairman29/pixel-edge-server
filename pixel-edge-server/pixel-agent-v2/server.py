@@ -72,6 +72,7 @@ Env: PORT, BIND_HOST, REFLEXIVE_URL, GATEWAY_TOKEN, GATEWAY_TOKEN_FILE, GATEWAY_
 import hmac
 import http.server
 import json
+import math
 import os
 import re
 import shutil
@@ -141,8 +142,9 @@ def token_matches(header_value, token):
     """Constant-time check of an Authorization header against the token."""
     if not token:
         return False
-    auth = header_value or ""
-    supplied = auth[7:].strip() if auth.startswith("Bearer ") else ""
+    # RFC 7235: the auth scheme is case-insensitive ("bearer", "BEARER"); one or more spaces follow it.
+    scheme, _, supplied = (header_value or "").strip().partition(" ")
+    supplied = supplied.strip() if scheme.lower() == "bearer" else ""
     return bool(supplied) and hmac.compare_digest(supplied.encode("utf-8"), token.encode("utf-8"))
 
 
@@ -339,11 +341,15 @@ SYNC_BREAKER = Breaker("inbound_sync", initial_s=5.0, max_s=600.0)
 
 
 def _retry_after_header(err):
+    """Retry-After in seconds, or None when absent, an HTTP-date, negative, NaN or infinite."""
     try:
         value = err.headers.get("Retry-After") if getattr(err, "headers", None) else None
-        return float(value) if value is not None else None
+        seconds = float(value) if value is not None else None
     except (TypeError, ValueError):
         return None
+    if seconds is None or not math.isfinite(seconds) or seconds < 0:
+        return None
+    return seconds
 
 
 class EdgeGuard:
@@ -453,6 +459,18 @@ def guard_decision():
     return EDGE_GUARD.evaluate(cached_battery())
 
 
+def _completion_text(data):
+    """choices[0].message.content of an OpenAI-style reply, or None if missing, malformed or blank."""
+    choices = data.get("choices") if isinstance(data, dict) else None
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return None
+    message = choices[0].get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    if not isinstance(content, str) or not content.strip():
+        return None
+    return content
+
+
 def query_reflexive_model(prompt):
     """Forward to the on-device reflexive model (REFLEXIVE_URL, port 9090).
 
@@ -473,10 +491,14 @@ def query_reflexive_model(prompt):
         req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=15) as resp:
             data = json.loads(resp.read().decode("utf-8"))
+        content = _completion_text(data)
+        if content is None:
+            # A 200 with no usable reply is a failure too: count it, so a broken model opens
+            # the breaker instead of every request paying the round trip for nothing.
+            REFLEXIVE_BREAKER.failure("malformed or empty completion")
+            return None
         REFLEXIVE_BREAKER.success()
-        choices = data.get("choices", []) if isinstance(data, dict) else []
-        if choices:
-            return choices[0].get("message", {}).get("content", "")
+        return content
     except urllib.error.HTTPError as e:
         # 503 + Retry-After is Jarvis saying "model not loaded" or "too hot": wait that long.
         REFLEXIVE_BREAKER.failure(f"HTTP {e.code}", retry_after_s=_retry_after_header(e))
@@ -679,8 +701,8 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
         allowed.update(h.lower() for h in _csv_env("GATEWAY_ALLOWED_HOSTS"))
         return allowed
 
-    def _guard(self, path):
-        """Apply the contract. True = proceed; False = an error was already sent."""
+    def _host_and_origin_ok(self):
+        """Host allowlist + same-origin check. True = proceed; False = a 403 was already sent."""
         host = (self.headers.get("Host") or "").strip().lower()
         if host not in self._allowed_hosts():
             self._send_json(403, {"status": "error", "error": "forbidden: Host header not allowed"})
@@ -691,6 +713,12 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
             if o != f"http://{host}" and o not in {x.lower() for x in _csv_env("GATEWAY_ALLOWED_ORIGINS")}:
                 self._send_json(403, {"status": "error", "error": "forbidden: cross-origin request"})
                 return False
+        return True
+
+    def _guard(self, path):
+        """Apply the contract. True = proceed; False = an error was already sent."""
+        if not self._host_and_origin_ok():
+            return False
         if self.command == "POST":
             ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
             if ctype != "application/json":
@@ -743,6 +771,9 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
 
     def do_OPTIONS(self):
         # No CORS: browsers get no Access-Control-Allow-* headers, so cross-origin preflights fail.
+        # Same Host/Origin contract as every other verb (a rebinding page gets a 403, not a 204).
+        if not self._host_and_origin_ok():
+            return
         self.send_response(204)
         self.send_header("Content-Length", "0")
         self.end_headers()

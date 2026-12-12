@@ -17,9 +17,10 @@ TEST="$APP/test/java/com/d6/jarvis"
 
 # Sources under unit test. Add a file here when a new test needs it; it must not import
 # android.* (other than android.util.Log), androidx.* or MediaPipe.
-SOURCES=(BackendRouter Backoff GatewayClient GatewayConfig GatewayHealthMonitor GatewayProtocol HealthReport NetworkSnapshot PowerGuard ReconnectLoop TelegramAccess)
+SOURCES=(ApiGuard BackendRouter Backoff ChatPrompt GatewayClient GatewayConfig GatewayHealthMonitor GatewayProtocol HealthReport HttpApiServer LocalInferenceGate NetworkSnapshot PowerGuard ReconnectLoop ServiceLifecycle TelegramAccess)
 
-M=https://repo1.maven.org/maven2
+# MAVEN_BASE overrides the repository (e.g. a mirror when Maven Central rate-limits with 429).
+M="${MAVEN_BASE:-https://repo1.maven.org/maven2}"
 JARS=(
   "junit/junit/4.13.2/junit-4.13.2.jar"
   "org/hamcrest/hamcrest-core/1.3/hamcrest-core-1.3.jar"
@@ -29,6 +30,7 @@ JARS=(
   "org/jetbrains/kotlinx/kotlinx-coroutines-core-jvm/1.7.3/kotlinx-coroutines-core-jvm-1.7.3.jar"
   "org/jetbrains/kotlinx/kotlinx-coroutines-test-jvm/1.7.3/kotlinx-coroutines-test-jvm-1.7.3.jar"
   "org/json/json/20240303/json-20240303.jar"
+  "org/nanohttpd/nanohttpd/2.3.1/nanohttpd-2.3.1.jar"   # matches app/build.gradle
 )
 
 mkdir -p "$CACHE/jars"

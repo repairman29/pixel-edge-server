@@ -9,6 +9,7 @@ import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.withLock
 
 /**
  * The heart of everything.
@@ -41,8 +42,11 @@ class JarvisService : Service() {
         const val EXTRA_TOKEN = "telegram_token"
         const val EXTRA_MODEL_PATH = "model_path"
 
-        const val ACTION_START = "com.d6.jarvis.START"
-        const val ACTION_STOP  = "com.d6.jarvis.STOP"
+        const val ACTION_START = ServiceLifecycle.ACTION_START
+        const val ACTION_STOP  = ServiceLifecycle.ACTION_STOP
+
+        private const val PREF_TELEGRAM_TOKEN = "telegram_token"
+        private const val PREF_MODEL_PATH = "model_path"
 
         // Broadcast actions so MainActivity can update its UI
         const val BROADCAST_STATUS = "com.d6.jarvis.STATUS"
@@ -65,7 +69,29 @@ class JarvisService : Service() {
         }
     }
 
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    /**
+     * Logs and reports a failure in any service coroutine instead of letting it crash the
+     * process (an uncaught exception in a launch{} on Dispatchers.Default kills the app, and
+     * START_STICKY then restarts it into the same failure).
+     */
+    private val crashGuard = CoroutineExceptionHandler { _, e ->
+        Log.e(TAG, "Service coroutine failed", e)
+        try {
+            broadcast("⚠️ Internal error: ${e.javaClass.simpleName}")
+        } catch (_: Exception) {
+        }
+    }
+
+    /** Recreated on each boot: shutdown() cancels it, and a later START must still launch work. */
+    @Volatile
+    private var serviceScope = newScope()
+
+    private fun newScope() = CoroutineScope(SupervisorJob() + Dispatchers.Default + crashGuard)
+
+    private val lifecycle = ServiceLifecycle()
+
+    /** boot() and reconfigure runs one at a time, so components are never started twice. */
+    private val bootMutex = kotlinx.coroutines.sync.Mutex()
 
     // Gateway integration (new)
     private lateinit var toolExecutor: ToolExecutor
@@ -119,27 +145,57 @@ class JarvisService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            ACTION_START -> {
-                val token = intent.getStringExtra(EXTRA_TOKEN)?.takeIf { it.isNotEmpty() }
-                    ?: BuildConfig.TELEGRAM_BOT_TOKEN
-                val modelPath = intent.getStringExtra(EXTRA_MODEL_PATH)
-                    ?: LlmEngine.DEFAULT_MODEL_PATH
-
+        val plan = lifecycle.onStartCommand(intent?.action)
+        Log.i(TAG, "onStartCommand action=${intent?.action} plan=${plan.action} boots=${lifecycle.boots}")
+        when (plan.action) {
+            ServiceLifecycle.Action.BOOT, ServiceLifecycle.Action.RECONFIGURE -> {
+                // A null intent is START_STICKY's restart after the process died: boot from saved settings.
+                val config = resolveStartConfig(intent)
+                try {
+                    startForeground(
+                        NOTIF_ID,
+                        buildNotification(if (plan.restartedAfterCrash) "Restarting after a crash…" else "Starting…"),
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                    )
+                } catch (e: Exception) {
+                    // Android 12+ can refuse a background foreground-service start
+                    // (ForegroundServiceStartNotAllowedException) on a sticky restart. Crashing here
+                    // would just restart into the same refusal: keep serving as a plain service.
+                    Log.w(TAG, "startForeground refused: ${e.message}")
+                }
+                if (plan.action == ServiceLifecycle.Action.BOOT) {
+                    if (!serviceScope.isActive) serviceScope = newScope()
+                    acquireWakeLock()
+                    if (plan.restartedAfterCrash) Log.w(TAG, "Restarted by the system after the process died")
+                }
                 // Settings may have changed since onCreate (service kept alive by START_STICKY).
                 gatewayClient.shutdown()
                 gatewayClient = buildGatewayClient()
-
-                startForeground(NOTIF_ID, buildNotification("Starting…"), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-                acquireWakeLock()
-                serviceScope.launch { boot(token, modelPath) }
+                serviceScope.launch {
+                    bootMutex.withLock { boot(config.telegramToken, config.modelPath, plan.restartedAfterCrash) }
+                }
             }
-            ACTION_STOP -> {
+            ServiceLifecycle.Action.SHUTDOWN -> {
                 shutdown()
                 stopSelf()
             }
+            ServiceLifecycle.Action.STOP_SELF -> stopSelf()
+            ServiceLifecycle.Action.IGNORE -> Unit
         }
         return START_STICKY
+    }
+
+    /** Telegram token + model path: the START intent, else what MainActivity saved, else build defaults. */
+    private fun resolveStartConfig(intent: Intent?): StartConfig {
+        val prefs = getSharedPreferences(GatewayConfig.PREFS, Context.MODE_PRIVATE)
+        return StartConfig.resolve(
+            intentToken = intent?.getStringExtra(EXTRA_TOKEN),
+            intentModelPath = intent?.getStringExtra(EXTRA_MODEL_PATH),
+            savedToken = prefs.getString(PREF_TELEGRAM_TOKEN, null),
+            savedModelPath = prefs.getString(PREF_MODEL_PATH, null),
+            buildToken = BuildConfig.TELEGRAM_BOT_TOKEN,
+            defaultModelPath = LlmEngine.DEFAULT_MODEL_PATH
+        )
     }
 
     /** Gateway URL + token from the app's private prefs, falling back to defaults. */
@@ -155,7 +211,8 @@ class JarvisService : Service() {
     }
 
     override fun onDestroy() {
-        shutdown()
+        // After ACTION_STOP the shutdown already ran: do not stop everything (and broadcast) twice.
+        if (lifecycle.onDestroy()) shutdown()
         super.onDestroy()
         Log.d(TAG, "Service destroyed")
     }
@@ -166,7 +223,12 @@ class JarvisService : Service() {
     // Boot sequence
     // ------------------------------------------------------------------
 
-    private suspend fun boot(telegramToken: String, modelPath: String) {
+    private suspend fun boot(telegramToken: String, modelPath: String, restartedAfterCrash: Boolean = false) {
+        // A reconfigure (second START) replaces the running bot and HTTP server instead of
+        // starting duplicates (409 Conflict on Telegram, "address in use" on :9090).
+        stopComponents()
+        currentModelPath = modelPath
+        if (restartedAfterCrash) broadcast("↻ Restarted after the app was stopped by the system")
         broadcast("Initializing services…")
         updateNotification("Initializing services…")
 
@@ -208,19 +270,7 @@ class JarvisService : Service() {
                 diagnostics = ::diagnostics,
                 admitLocal = { powerGuard.admit(deviceSensors.read(), System.currentTimeMillis()) },
                 localBlocked = { !powerDecision().allowsLocalInference },
-                onLoadModel = {
-                    serviceScope.launch {
-                        broadcast("Loading local LLM (via /load-model)…")
-                        try {
-                            llmEngine.initialize(LlmEngine.DEFAULT_MODEL_PATH, LlmEngine.Companion.BackendPreference.AUTO)
-                            broadcast("${llmEngine.getStatus()} ✓")
-                        } catch (e: Exception) {
-                            val msg = "Model load failed: ${e.message}"
-                            broadcast(msg)
-                            Log.e(TAG, msg, e)
-                        }
-                    }
-                }
+                onLoadModel = { startModelLoad(modelPath, "via /load-model") }
             ).also { it.start() }
             broadcast("HTTP API on :$HTTP_PORT ✓")
             Log.d(TAG, "HTTP server started on port $HTTP_PORT")
@@ -241,9 +291,10 @@ class JarvisService : Service() {
                     onMessage = { chatId, userId, text -> handleMessage(chatId, userId, text) }
                 )
                 bot.start(serviceScope)
+                // Track it before anything else can throw, so stopComponents() can always stop it.
+                telegramBot = bot
 
                 val botName = withContext(Dispatchers.IO) { bot.getBotInfo() }
-                telegramBot = bot
 
                 val backend = if (gatewayClient.isAvailable) "OpenClaw Gateway" else "Local NPU"
                 val status = "Telegram ${botName ?: "connected"} ✓ ($backend)"
@@ -437,16 +488,8 @@ class JarvisService : Service() {
                     return "Local LLM paused by the thermal/battery guard: ${decision.reasons.joinToString("; ")}. " +
                         "It will be allowed again once the phone cools down / charges."
                 }
-                if (!llmEngine.isReady) {
-                    serviceScope.launch {
-                        broadcast("Loading local LLM...")
-                        try {
-                            llmEngine.initialize(LlmEngine.DEFAULT_MODEL_PATH, LlmEngine.Companion.BackendPreference.AUTO)
-                            broadcast("✓ Local LLM ready")
-                        } catch (e: Exception) {
-                            broadcast("❌ Failed to load local LLM: ${e.message}")
-                        }
-                    }
+                if (!llmEngine.isReady && !startModelLoad(currentModelPath, "via !use local")) {
+                    return "Switching to Local LLM mode... (model load already in progress)"
                 }
                 "Switching to Local LLM mode..."
             }
@@ -530,7 +573,53 @@ class JarvisService : Service() {
         val prompt = llmEngine.buildChatPrompt(
             listOf("system" to buildSystemPrompt(allowTools = false), "user" to text)
         )
-        return llmEngine.generate(prompt)
+        return try {
+            llmEngine.generate(prompt)
+        } catch (e: InferenceBusyException) {
+            "⏳ The local model is still busy with an earlier message. Try again in a minute."
+        } catch (e: InferenceTimeoutException) {
+            "⌛ The local model took too long (over ${e.timeoutMs / 1000}s) and the reply was dropped. Try a shorter message."
+        } catch (e: InferenceClosedException) {
+            "The local model is reloading or shutting down. Try again shortly."
+        } catch (e: IllegalStateException) {
+            BackendRouter.unavailableMessage(preferGateway)
+        }
+    }
+
+    /** Model path of the current boot (from the START intent or saved settings). */
+    @Volatile
+    private var currentModelPath: String = LlmEngine.DEFAULT_MODEL_PATH
+
+    /**
+     * Starts a background model load unless one is already running (single flight: two
+     * concurrent native loads leak GPU/NPU memory). Returns false when one was already running.
+     */
+    private fun startModelLoad(modelPath: String, why: String): Boolean {
+        if (!llmEngine.loadGate.tryBegin()) {
+            Log.i(TAG, "Model load ($why) skipped: already loading")
+            return false
+        }
+        try {
+            serviceScope.launch {
+                try {
+                    broadcast("Loading local LLM ($why)…")
+                    llmEngine.initialize(modelPath, LlmEngine.Companion.BackendPreference.AUTO)
+                    broadcast("${llmEngine.getStatus()} ✓")
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    val msg = "Model load failed: ${e.message}"
+                    broadcast(msg)
+                    Log.e(TAG, msg, e)
+                } finally {
+                    llmEngine.loadGate.end()
+                }
+            }
+        } catch (e: Exception) {
+            llmEngine.loadGate.end()
+            throw e
+        }
+        return true
     }
 
     private fun buildSystemPrompt(allowTools: Boolean = true): String {
@@ -582,16 +671,26 @@ class JarvisService : Service() {
 
     private fun shutdown() {
         Log.d(TAG, "Shutting down")
-        gatewayMonitorJob?.cancel()
-        powerMonitorJob?.cancel()
-        networkWatcher?.stop()
-        telegramBot?.stop()
-        httpServer?.stop()
+        stopComponents()
         llmEngine.shutdown()
         gatewayClient.shutdown()
         serviceScope.cancel()
         releaseWakeLock()
         broadcast("Stopped")
+    }
+
+    /** Stops the bot, HTTP server and monitors. Idempotent; each step is isolated so one failure cannot skip the rest. */
+    private fun stopComponents() {
+        fun step(name: String, block: () -> Unit) = try {
+            block()
+        } catch (e: Exception) {
+            Log.w(TAG, "stop $name failed: ${e.message}")
+        }
+        step("gateway monitor") { gatewayMonitorJob?.cancel(); gatewayMonitorJob = null }
+        step("power monitor") { powerMonitorJob?.cancel(); powerMonitorJob = null }
+        step("network watcher") { networkWatcher?.stop(); networkWatcher = null }
+        step("telegram") { telegramBot?.stop(); telegramBot = null }
+        step("http") { httpServer?.stop(); httpServer = null }
     }
 
     // ------------------------------------------------------------------
@@ -659,6 +758,8 @@ class JarvisService : Service() {
     // ------------------------------------------------------------------
 
     private fun acquireWakeLock() {
+        // A held lock is reused: a second acquire() would leak it (it is reference counted).
+        if (wakeLock?.isHeld == true) return
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(
             PowerManager.PARTIAL_WAKE_LOCK,

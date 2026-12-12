@@ -46,6 +46,7 @@ All runtime is on the Pixel: no Mac in the loop.
 - **PORT**, gateway listen port (default 18789).
 - **BIND_HOST** (or `--bind <host>`), listen address, default `127.0.0.1`. Set `0.0.0.0` only on purpose: it exposes `/chat` on Wi-Fi / cellular / Tailscale, and the gateway prints a warning.
 - **GATEWAY_ALLOWED_HOSTS** / **GATEWAY_ALLOWED_ORIGINS**, comma-separated extras. The Rust gateway sends no CORS headers and answers 403 unless the `Host` header is `127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>` or the bound address (DNS-rebinding guard), and unless any `Origin` header is same-origin. Add a host here if you reach it by name (e.g. a Tailscale MagicDNS name with `BIND_HOST` set).
+- **GATEWAY_TOKEN** / **GATEWAY_TOKEN_FILE**, the same bearer-token contract as `server.py` below: OFF unless one is set (default file `~/.config/pixel-gateway/token`, re-read per request). When on, everything except `GET /` and `GET /health` needs `Authorization: Bearer <token>` (scheme case-insensitive), else 401.
 
 ## 503 / Jarvis crashes
 

@@ -9,6 +9,12 @@
 //! rebinding, and a request carrying an Origin header must be same-origin (or listed in
 //! GATEWAY_ALLOWED_ORIGINS). Before this, `CorsLayer::permissive()` let any web page open in a
 //! browser on the phone, or on a Mac with `adb forward`, drive /chat and read the replies.
+//!
+//! Bearer token (same contract as server.py), OFF unless configured: GATEWAY_TOKEN if set, else
+//! the contents of GATEWAY_TOKEN_FILE (default ~/.config/pixel-gateway/token), whitespace
+//! stripped, read per request so rotating the file needs no restart. When on, every route but
+//! `GET /` and `GET /health` needs `Authorization: Bearer <token>` (401 otherwise). It stops
+//! other apps on the phone, which can all reach loopback, from using /chat.
 
 use axum::{
     extract::{Request, State},
@@ -22,6 +28,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 #[derive(Debug, Deserialize)]
@@ -217,11 +224,82 @@ fn csv_env(name: &str) -> Vec<String> {
         .collect()
 }
 
-/// Host / Origin allowlists, fixed at startup from the bound address and env.
+const DEFAULT_TOKEN_FILE: &str = "~/.config/pixel-gateway/token";
+
+/// GET paths that stay open when the bearer token is on (liveness probes).
+const PUBLIC_GET_PATHS: [&str; 2] = ["/", "/health"];
+
+/// Where the bearer token comes from. Resolved on every request (file rotation, no restart).
+#[derive(Debug, Clone, Default)]
+struct TokenSource {
+    env_token: Option<String>,
+    file: Option<PathBuf>,
+}
+
+impl TokenSource {
+    /// From GATEWAY_TOKEN / GATEWAY_TOKEN_FILE / HOME, like server.py's gateway_token().
+    fn from_env(token: Option<String>, file: Option<String>, home: Option<String>) -> Self {
+        let file = file
+            .map(|f| f.trim().to_string())
+            .filter(|f| !f.is_empty())
+            .unwrap_or_else(|| DEFAULT_TOKEN_FILE.to_string());
+        let file = match (file.strip_prefix("~/"), home) {
+            (Some(rest), Some(h)) if !h.is_empty() => Some(PathBuf::from(h).join(rest)),
+            (Some(_), _) => None, // no HOME: no default file
+            (None, _) => Some(PathBuf::from(file)),
+        };
+        TokenSource {
+            env_token: token,
+            file,
+        }
+    }
+
+    /// The token, or None when auth is off (nothing set, blank, or an unreadable file).
+    fn current(&self) -> Option<String> {
+        if let Some(t) = self.env_token.as_deref().map(str::trim) {
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+        let path = self.file.as_ref()?;
+        let text = std::fs::read_to_string(path).ok()?;
+        let t = text.trim();
+        (!t.is_empty()).then(|| t.to_string())
+    }
+}
+
+/// Constant-time byte comparison (the length is not secret; the contents are).
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// True when `authorization` is `Bearer <token>` (scheme case-insensitive, RFC 7235).
+fn token_matches(authorization: Option<&str>, token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    let Some(value) = authorization.map(str::trim) else {
+        return false;
+    };
+    let Some((scheme, supplied)) = value.split_once(' ') else {
+        return false;
+    };
+    let supplied = supplied.trim();
+    scheme.eq_ignore_ascii_case("bearer")
+        && !supplied.is_empty()
+        && ct_eq(supplied.as_bytes(), token.as_bytes())
+}
+
+/// Host / Origin allowlists, fixed at startup from the bound address and env, plus the
+/// optional bearer token.
 #[derive(Debug, Clone)]
 struct Guard {
     hosts: HashSet<String>,
     origins: HashSet<String>,
+    token: TokenSource,
 }
 
 impl Guard {
@@ -243,6 +321,30 @@ impl Guard {
         Guard {
             hosts,
             origins: extra_origins.into_iter().collect(),
+            token: TokenSource::default(),
+        }
+    }
+
+    fn with_token(mut self, token: TokenSource) -> Self {
+        self.token = token;
+        self
+    }
+
+    /// None = authorized (or auth off, or a public liveness GET); Some(reason) = 401.
+    fn check_auth(
+        &self,
+        method: &str,
+        path: &str,
+        authorization: Option<&str>,
+    ) -> Option<&'static str> {
+        if method.eq_ignore_ascii_case("GET") && PUBLIC_GET_PATHS.contains(&path) {
+            return None;
+        }
+        let token = self.token.current()?;
+        if token_matches(authorization, &token) {
+            None
+        } else {
+            Some("unauthorized: missing or invalid bearer token")
         }
     }
 
@@ -272,6 +374,18 @@ async fn guard_mw(State(guard): State<Arc<Guard>>, req: Request, next: Next) -> 
     if let Some(reason) = guard.check(host, origin) {
         return (
             StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "status": "error", "error": reason })),
+        )
+            .into_response();
+    }
+    // A non-UTF-8 Authorization header is simply wrong, not a crash.
+    let auth = h
+        .get(header::AUTHORIZATION)
+        .map(|v| v.to_str().unwrap_or(""));
+    if let Some(reason) = guard.check_auth(req.method().as_str(), req.uri().path(), auth) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer")],
             Json(serde_json::json!({ "status": "error", "error": reason })),
         )
             .into_response();
@@ -308,11 +422,20 @@ async fn main() {
             addr
         );
     }
+    let token = TokenSource::from_env(
+        std::env::var("GATEWAY_TOKEN").ok(),
+        std::env::var("GATEWAY_TOKEN_FILE").ok(),
+        std::env::var("HOME").ok(),
+    );
+    if token.current().is_none() {
+        eprintln!("note: no GATEWAY_TOKEN / token file: /chat is open to every app on this device");
+    }
     let guard = Guard::new(
         addr,
         csv_env("GATEWAY_ALLOWED_HOSTS"),
         csv_env("GATEWAY_ALLOWED_ORIGINS"),
-    );
+    )
+    .with_token(token);
     let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(l) => l,
         Err(e) => {
@@ -493,5 +616,195 @@ mod tests {
             "{}",
             preflight
         );
+    }
+
+    // ---------------------------------------------------------------- bearer token
+
+    fn tmp_file(name: &str, contents: Option<&str>) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("pixel-agent-v2-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(name);
+        match contents {
+            Some(c) => std::fs::write(&p, c).unwrap(),
+            None => {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+        p
+    }
+
+    fn file_source(p: &std::path::Path) -> TokenSource {
+        TokenSource {
+            env_token: None,
+            file: Some(p.to_path_buf()),
+        }
+    }
+
+    #[test]
+    fn ct_eq_compares_contents_and_length() {
+        assert!(ct_eq(b"abc", b"abc"));
+        assert!(ct_eq(b"", b""));
+        assert!(!ct_eq(b"abc", b"abd"));
+        assert!(!ct_eq(b"abc", b"abcd"));
+        assert!(!ct_eq(b"abc", b""));
+    }
+
+    #[test]
+    fn bearer_scheme_is_case_insensitive() {
+        for h in [
+            "Bearer s3cret",
+            "bearer s3cret",
+            "BEARER s3cret",
+            "Bearer   s3cret",
+            "  Bearer s3cret  ",
+        ] {
+            assert!(token_matches(Some(h), "s3cret"), "{}", h);
+        }
+    }
+
+    #[test]
+    fn bad_authorization_is_refused() {
+        for h in [
+            "",
+            "Bearer",
+            "Bearer ",
+            "s3cret",
+            "Basic s3cret",
+            "Bearers3cret",
+            "Bearer s3cre",
+            "Bearer s3cret2",
+            "Bearer S3CRET",
+            "Bearer s3cret extra",
+        ] {
+            assert!(!token_matches(Some(h), "s3cret"), "{:?}", h);
+        }
+        assert!(!token_matches(None, "s3cret"));
+        assert!(!token_matches(Some("Bearer "), ""));
+        assert!(!token_matches(Some("Bearer x"), ""));
+    }
+
+    #[test]
+    fn token_env_wins_and_blank_env_falls_back_to_file() {
+        let f = tmp_file("env-wins", Some("  from-file\n"));
+        let src = TokenSource {
+            env_token: Some(" from-env ".into()),
+            file: Some(f.clone()),
+        };
+        assert_eq!(src.current().as_deref(), Some("from-env"));
+        let src = TokenSource {
+            env_token: Some("   ".into()),
+            file: Some(f),
+        };
+        assert_eq!(src.current().as_deref(), Some("from-file"));
+    }
+
+    #[test]
+    fn missing_or_empty_token_file_keeps_auth_off() {
+        assert_eq!(TokenSource::default().current(), None);
+        let missing = tmp_file("missing", None);
+        assert_eq!(file_source(&missing).current(), None);
+        let empty = tmp_file("empty", Some(" \n\t"));
+        assert_eq!(file_source(&empty).current(), None);
+    }
+
+    #[test]
+    fn token_file_rotation_needs_no_restart() {
+        let f = tmp_file("rotate", Some("one"));
+        let g = loopback_guard().with_token(file_source(&f));
+        assert!(g.check_auth("POST", "/chat", Some("Bearer one")).is_none());
+        std::fs::write(&f, "two").unwrap();
+        assert!(g.check_auth("POST", "/chat", Some("Bearer one")).is_some());
+        assert!(g.check_auth("POST", "/chat", Some("Bearer two")).is_none());
+        std::fs::remove_file(&f).unwrap();
+        assert!(
+            g.check_auth("POST", "/chat", None).is_none(),
+            "auth off again"
+        );
+    }
+
+    #[test]
+    fn token_source_paths_from_env() {
+        let s = TokenSource::from_env(None, None, Some("/home/u".into()));
+        assert_eq!(
+            s.file,
+            Some(PathBuf::from("/home/u/.config/pixel-gateway/token"))
+        );
+        let s = TokenSource::from_env(None, Some("  ".into()), Some("/home/u".into()));
+        assert_eq!(
+            s.file,
+            Some(PathBuf::from("/home/u/.config/pixel-gateway/token"))
+        );
+        let s = TokenSource::from_env(None, Some("/etc/tok".into()), None);
+        assert_eq!(s.file, Some(PathBuf::from("/etc/tok")));
+        let s = TokenSource::from_env(None, Some("~/t".into()), Some("/h".into()));
+        assert_eq!(s.file, Some(PathBuf::from("/h/t")));
+        let s = TokenSource::from_env(Some("x".into()), None, None);
+        assert_eq!(s.file, None);
+        assert_eq!(s.current().as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn auth_off_by_default_and_public_paths_stay_open() {
+        let g = loopback_guard();
+        assert!(g.check_auth("POST", "/chat", None).is_none());
+        let g = loopback_guard().with_token(TokenSource {
+            env_token: Some("s3cret".into()),
+            file: None,
+        });
+        assert!(g.check_auth("GET", "/", None).is_none());
+        assert!(g.check_auth("GET", "/health", None).is_none());
+        assert!(g.check_auth("POST", "/health", None).is_some());
+        assert!(g.check_auth("POST", "/chat", None).is_some());
+        assert!(g.check_auth("GET", "/chat", None).is_some());
+        assert!(g.check_auth("OPTIONS", "/chat", None).is_some());
+        assert!(g
+            .check_auth("POST", "/chat", Some("bearer s3cret"))
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn http_bearer_token() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let guard = Guard::new(addr, vec![], vec![]).with_token(TokenSource {
+            env_token: Some("s3cret".into()),
+            file: None,
+        });
+        tokio::spawn(async move { axum::serve(listener, app(guard)).await.unwrap() });
+        let port = addr.port();
+        let req = |extra: &str, method: &str, path: &str| {
+            format!(
+                "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{}Content-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi",
+                method, path, port, extra
+            )
+        };
+
+        let health = raw(addr, req("", "GET", "/health")).await;
+        assert!(health.starts_with("http/1.1 200"), "{}", health);
+
+        let none = raw(addr, req("", "POST", "/chat")).await;
+        assert!(none.starts_with("http/1.1 401"), "{}", none);
+        assert!(none.contains("www-authenticate: bearer"), "{}", none);
+        assert!(!none.contains("access-control-allow-origin"), "{}", none);
+
+        let wrong = raw(addr, req("Authorization: Bearer nope\r\n", "POST", "/chat")).await;
+        assert!(wrong.starts_with("http/1.1 401"), "{}", wrong);
+
+        // Right token (lower-case scheme): auth passes, and the text/plain body is then a 415
+        // from the Json extractor (no model call needed to prove the token was accepted).
+        let right = raw(
+            addr,
+            req("Authorization: bearer s3cret\r\n", "POST", "/chat"),
+        )
+        .await;
+        assert!(right.starts_with("http/1.1 415"), "{}", right);
+
+        // Host / Origin are checked first: a rebinding page learns nothing about auth.
+        let rebind = raw(
+            addr,
+            "POST /chat HTTP/1.1\r\nHost: evil.example\r\nAuthorization: Bearer s3cret\r\nConnection: close\r\n\r\n".to_string(),
+        )
+        .await;
+        assert!(rebind.starts_with("http/1.1 403"), "{}", rebind);
     }
 }

@@ -4,15 +4,23 @@ import android.content.Context
 import android.util.Log
 import com.google.mediapipe.tasks.genai.llminference.LlmInference
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import java.util.concurrent.Semaphore
 
 /**
  * Wraps MediaPipe LlmInference with dual backend support (CPU & GPU/NPU).
- * Thread-safe: one inference at a time.
  * Auto-detects and uses GPU/NPU when available, falls back to CPU.
+ *
+ * Thread-safety and timeouts go through [LocalInferenceGate]: one native generation at a time,
+ * a deadline for callers ([InferenceBusyException] / [InferenceTimeoutException]), and the
+ * native instance is never closed under a running generation (reload and shutdown wait for it).
+ * Loads are serialized; [loadGate] lets callers skip a load that is already running.
  */
-class LlmEngine(private val context: Context) {
+class LlmEngine(
+    private val context: Context,
+    private val gate: LocalInferenceGate = LocalInferenceGate()
+) : LocalModel {
 
     companion object {
         private const val TAG = "LlmEngine"
@@ -26,15 +34,19 @@ class LlmEngine(private val context: Context) {
         }
     }
 
+    @Volatile
     private var llm: LlmInference? = null
-    private val lock = Semaphore(1)
+    private val loadMutex = Mutex()
+
+    /** Single-flight guard for callers that start loads in the background (`/load-model`, `!use local`). */
+    val loadGate = ModelLoadGate()
 
     @Volatile
-    var isReady = false
+    override var isReady = false
         private set
 
     @Volatile
-    var loadError: String? = null
+    override var loadError: String? = null
         private set
 
     @Volatile
@@ -48,17 +60,31 @@ class LlmEngine(private val context: Context) {
     suspend fun initialize(
         modelPath: String = DEFAULT_MODEL_PATH,
         preference: BackendPreference = BackendPreference.AUTO
-    ) = withContext(Dispatchers.IO) {
-        Log.d(TAG, "Loading model from $modelPath with preference: $preference")
-        isReady = false
-        loadError = null
-        activeBackend = null
+    ) = loadMutex.withLock {
+        withContext(Dispatchers.IO) {
+            Log.d(TAG, "Loading model from $modelPath with preference: $preference")
+            // Retire the old instance first; it is closed only once no generation uses it.
+            releaseCurrent()
+            loadError = null
 
-        when (preference) {
-            BackendPreference.CPU -> initializeWithBackend(modelPath, LlmInference.Backend.CPU)
-            BackendPreference.GPU -> initializeWithBackend(modelPath, LlmInference.Backend.GPU)
-            BackendPreference.AUTO -> initializeAuto(modelPath)
+            when (preference) {
+                BackendPreference.CPU -> initializeWithBackend(modelPath, LlmInference.Backend.CPU)
+                BackendPreference.GPU -> initializeWithBackend(modelPath, LlmInference.Backend.GPU)
+                BackendPreference.AUTO -> initializeAuto(modelPath)
+            }
+            // A GPU attempt that failed before the CPU fallback succeeded leaves no stale error.
+            loadError = null
+            gate.reopen()
         }
+    }
+
+    /** Marks the engine unloaded and closes the current native instance once it is idle. */
+    private fun releaseCurrent() {
+        val old = llm
+        llm = null
+        isReady = false
+        activeBackend = null
+        gate.closeAsync { old?.close() }
     }
 
     /**
@@ -100,7 +126,6 @@ class LlmEngine(private val context: Context) {
                 .setPreferredBackend(backend)
                 .build()
 
-            llm?.close()
             llm = LlmInference.createFromOptions(context, options)
             activeBackend = backend
             isReady = true
@@ -120,22 +145,19 @@ class LlmEngine(private val context: Context) {
     }
 
     /**
-     * Generate a response for [prompt]. Suspends until complete.
-     * Serialized — concurrent callers queue up.
+     * Generate a response for [prompt]. One native generation at a time; waiting for the slot
+     * and generating share [LocalInferenceGate.timeoutMs]. See [LocalModel.generate] for errors.
      */
-    suspend fun generate(prompt: String): String = withContext(Dispatchers.IO) {
-        val engine = llm ?: throw IllegalStateException("LLM not initialized")
-
-        lock.acquire()
-        try {
+    override suspend fun generate(prompt: String): String {
+        if (!isReady) throw IllegalStateException("LLM not initialized")
+        return gate.run {
+            // Read under the gate: a reload/shutdown cannot close this instance mid-call.
+            val engine = llm ?: throw IllegalStateException("LLM not initialized")
             Log.d(TAG, "Generating for prompt (${prompt.length} chars) using ${activeBackend?.name ?: "unknown"} backend")
             val startTime = System.currentTimeMillis()
             val result = engine.generateResponse(prompt)
-            val duration = System.currentTimeMillis() - startTime
-            Log.d(TAG, "Generation done (${result.length} chars) in ${duration}ms")
+            Log.d(TAG, "Generation done (${result.length} chars) in ${System.currentTimeMillis() - startTime}ms")
             result
-        } finally {
-            lock.release()
         }
     }
 
@@ -156,26 +178,17 @@ class LlmEngine(private val context: Context) {
     }
 
     /**
-     * Build a simple chat-style prompt from a list of messages.
-     * Works with Gemma instruct models.
+     * Gemma chat prompt from (role, content) pairs; see [ChatPrompt.build]. Never empty: with no
+     * usable message it is an empty model turn.
      */
-    fun buildChatPrompt(messages: List<Pair<String, String>>): String {
-        val sb = StringBuilder()
-        for ((role, content) in messages) {
-            when (role) {
-                "system" -> sb.append("<start_of_turn>user\n[System: $content]\n<end_of_turn>\n")
-                "user"   -> sb.append("<start_of_turn>user\n$content\n<end_of_turn>\n")
-                "assistant" -> sb.append("<start_of_turn>model\n$content\n<end_of_turn>\n")
-            }
-        }
-        sb.append("<start_of_turn>model\n")
-        return sb.toString()
-    }
+    fun buildChatPrompt(messages: List<Pair<String, String>>): String =
+        ChatPrompt.build(messages) ?: "<start_of_turn>model\n"
 
+    /**
+     * Stops admitting generations and frees the native model once any running generation
+     * returns. Does not block (safe from Service.onDestroy on the main thread).
+     */
     fun shutdown() {
-        llm?.close()
-        llm = null
-        isReady = false
-        activeBackend = null
+        releaseCurrent()
     }
 }

@@ -46,7 +46,7 @@ to build and test it. Setup for Termux, SSH and models is in [README.md](README.
 |---|---|---|
 | 18790 | pixel-agent-v2 Python gateway `server.py` (Termux): the app's default | `127.0.0.1` |
 | 18789 | OpenClaw/clawdbot or Rust gateway (Termux) | set by the gateway |
-| 9090 | Jarvis `HttpApiServer` | `127.0.0.1` (the API is unauthenticated) |
+| 9090 | Jarvis `HttpApiServer` | `127.0.0.1` (no token; Host/Origin/JSON guard, see "Local API guard") |
 
 To reach 9090 from a computer, use `adb forward tcp:9090 tcp:9090` or
 `ssh -L 9090:localhost:9090 …`. Both arrive on loopback.
@@ -109,7 +109,49 @@ unavailable, so chat goes to the gateway if it's up. `/infer`, `/v1/chat/complet
 changes are announced in the app log and notification.
 
 The local model is not loaded automatically (it has crashed the app on some builds).
-Load it with `!use local` in Telegram or `POST /load-model`.
+Load it with `!use local` in Telegram or `POST /load-model` (POST only; `GET` is 405). A second
+load request while one is running is a no-op (`202 "already in progress"`): two native loads
+at once leak GPU/NPU memory.
+
+## Local API guard (`ApiGuard`)
+
+Every request to `127.0.0.1:9090` passes the same browser checks as the gateways:
+
+| Check | Refusal |
+|---|---|
+| `Host` is `127.0.0.1`, `localhost` or `[::1]` (any port, so `adb forward tcp:19090 tcp:9090` works) | 403 (DNS rebinding) |
+| `Origin`, when sent, is `http://<Host>`; `Sec-Fetch-Site`, when sent, is `none` or `same-origin` | 403 (a web page you visit cannot drive the API) |
+| A POST with a body is `Content-Type: application/json` | 415 |
+| `Content-Length` is valid and at most 256 KiB | 400 / 411 / 413, before any buffer is allocated |
+| `messages` entries are objects with a known role and content | 400 (was a 500) |
+
+No CORS headers are sent. curl, the gateways and OpenClaw send no `Origin` and are unaffected.
+
+## Local inference timeouts (`LocalInferenceGate`)
+
+MediaPipe's `generateResponse` blocks and cannot be interrupted, so a timeout around it does
+not return early on its own. `LocalInferenceGate` runs it on a worker and the caller only
+waits for the result:
+
+- One native generation at a time. A caller that times out gets its answer, but the native
+  call keeps the slot until it really ends, so stuck calls never pile up.
+- Waiting for the slot and generating share one 90 s deadline. If the slot does not free up in
+  time, the reply is `503` + `Retry-After`; if the generation runs past the deadline, it is
+  `504`. A model unloaded mid-request is `503 Model not loaded`. Telegram users get a short
+  "busy" or "took too long" reply instead of an error.
+- Reload and shutdown never close the native model under a running generation (that is a
+  native use-after-free, which kills the process). The close waits until the generation
+  returns, and `onDestroy` does not block on it.
+
+## Service lifecycle and crash recovery (`ServiceLifecycle`)
+
+| Event | Before | Now |
+|---|---|---|
+| Process killed (low memory, native crash); `START_STICKY` restarts it with a null intent | nothing started: no HTTP API, no Telegram | boots from the saved Telegram token and model path |
+| Second START while running (Start button, quick reboot) | second boot: Telegram 409 Conflict, "address in use" on :9090, a leaked wake lock | reloads settings and replaces the bot and HTTP server in place; one wake lock |
+| STOP, then `onDestroy` | everything shut down twice | shut down once |
+| START after STOP on the same instance | nothing ran (cancelled scope) | boots with a fresh scope |
+| Exception in a service coroutine | process crash, then a sticky restart into the same crash | logged and shown in the app |
 
 ## Health & diagnostics
 
