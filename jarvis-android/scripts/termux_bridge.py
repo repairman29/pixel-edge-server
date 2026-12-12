@@ -7,7 +7,6 @@ Run this in Termux: python3 jarvis_bridge.py
 
 import json
 import os
-import sys
 import time
 import subprocess
 import signal
