@@ -131,7 +131,8 @@ See [ARCHITECTURE.md](ARCHITECTURE.md#security-model).
 Listens on `127.0.0.1`. From a computer, `adb forward tcp:9090 tcp:9090` first.
 
 ```bash
-# Health + diagnostics (gateway state, active backend, "degraded" flag)
+# Health + diagnostics (gateway state, active backend, "degraded" flag,
+# thermal/battery guard, network, Telegram backoff; see ARCHITECTURE.md)
 curl http://localhost:9090/status     # same as /health
 
 # Inference

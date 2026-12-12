@@ -50,9 +50,23 @@ Security contract (phone-side version of the Froogle local-daemon contract)
       client that opened a connection and never finished its request held a handler thread
       forever; enough of them exhaust threads/memory on the phone.
 
+Reliability
+  - Circuit breakers with exponential backoff guard the two outbound dependencies: the reflexive
+    model (REFLEXIVE_URL, Jarvis on :9090) and INBOUND_SYNC_URL (usually across Tailscale).
+    While a breaker is open, /chat and /v1/chat/completions answer from the rule-based fallback
+    at once (no 15 s timeout per request) and /inbound/sync answers 503 + Retry-After instead
+    of timing out once per message. A Retry-After from Jarvis (its thermal guard) is honoured.
+  - Thermal / battery guard (EdgeGuard) from termux-battery-status: at EDGE_BLOCK_TEMP_C
+    (default 45) battery temperature, or at <= EDGE_LOW_BATTERY_PCT (default 15) while not
+    charging, reflexive inference is skipped. Hysteresis: resumes at EDGE_RESUME_TEMP_C (42) /
+    EDGE_RESUME_BATTERY_PCT (20). Unknown readings never block.
+  - /health (with the token, or with auth off) adds "degraded", "guard" and "dependencies"
+    (breaker state per dependency).
+
 Env: PORT, BIND_HOST, REFLEXIVE_URL, GATEWAY_TOKEN, GATEWAY_TOKEN_FILE, GATEWAY_ALLOWED_HOSTS,
      GATEWAY_ALLOWED_ORIGINS, GATEWAY_MAX_BODY, GATEWAY_TIMEOUT, INBOUND_SYNC_URL, CAMERA_DIRS,
-     SMS_MAX_LEN, SMS_RATE_PER_MIN, GATEWAY_WAKELOCK (default 1).
+     SMS_MAX_LEN, SMS_RATE_PER_MIN, GATEWAY_WAKELOCK (default 1), EDGE_THROTTLE_TEMP_C,
+     EDGE_BLOCK_TEMP_C, EDGE_RESUME_TEMP_C, EDGE_LOW_BATTERY_PCT, EDGE_RESUME_BATTERY_PCT.
 """
 
 import hmac
@@ -66,6 +80,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -229,8 +244,225 @@ def get_inbound_sms(limit=10):
     return []
 
 
+# ---------------------------------------------------------------------------
+# Reliability: circuit breakers and the thermal / battery guard
+# ---------------------------------------------------------------------------
+
+def _float_env(name, default):
+    try:
+        return float(os.environ.get(name, default))
+    except ValueError:
+        return float(default)
+
+
+class Breaker:
+    """Circuit breaker with exponential backoff for one outbound dependency.
+
+    Closed: calls go through. After a failure the breaker opens for initial_s, doubling per
+    consecutive failure up to max_s; while open, allow() is False so callers fail fast instead
+    of waiting out a timeout. When the wait ends one caller gets through (half-open); success
+    closes the breaker, failure re-opens it for the next, longer delay. Thread-safe.
+    """
+
+    def __init__(self, name, initial_s=2.0, max_s=300.0, clock=time.monotonic):
+        if initial_s <= 0 or max_s < initial_s:
+            raise ValueError("need 0 < initial_s <= max_s")
+        self.name = name
+        self.initial_s = initial_s
+        self.max_s = max_s
+        self._clock = clock
+        self._lock = threading.Lock()
+        self.failures = 0
+        self.open_until = 0.0
+        self.last_error = None
+        self.last_ok = None
+        self._probing = False
+
+    def _delay(self):
+        return min(self.max_s, self.initial_s * (2 ** max(0, self.failures - 1)))
+
+    def allow(self):
+        with self._lock:
+            if self.failures == 0:
+                return True
+            if self._clock() < self.open_until or self._probing:
+                return False
+            self._probing = True  # half-open: one trial call
+            return True
+
+    def success(self):
+        with self._lock:
+            self.failures = 0
+            self.open_until = 0.0
+            self.last_error = None
+            self.last_ok = self._clock()
+            self._probing = False
+
+    def failure(self, error, retry_after_s=None):
+        """Record a failure. retry_after_s (e.g. a dependency's Retry-After) extends the wait."""
+        with self._lock:
+            self.failures += 1
+            wait = self._delay()
+            if retry_after_s is not None:
+                wait = max(wait, min(float(retry_after_s), self.max_s))
+            self.open_until = self._clock() + wait
+            self.last_error = str(error)[:200]
+            self._probing = False
+
+    def release(self):
+        """End a half-open trial that made no call (nothing to send); state is unchanged."""
+        with self._lock:
+            self._probing = False
+
+    def retry_after(self):
+        """Seconds until the next call may go through (0 when closed)."""
+        with self._lock:
+            if self.failures == 0:
+                return 0
+            return max(0, int(self.open_until - self._clock() + 0.999))
+
+    def snapshot(self):
+        retry = self.retry_after()
+        with self._lock:
+            state = "closed" if self.failures == 0 else ("open" if retry > 0 else "half_open")
+            return {
+                "state": state,
+                "consecutive_failures": self.failures,
+                "retry_in_s": retry,
+                "last_error": self.last_error,
+                "last_ok_age_s": None if self.last_ok is None else int(self._clock() - self.last_ok),
+            }
+
+
+REFLEXIVE_BREAKER = Breaker("reflexive", initial_s=2.0, max_s=120.0)
+SYNC_BREAKER = Breaker("inbound_sync", initial_s=5.0, max_s=600.0)
+
+
+def _retry_after_header(err):
+    try:
+        value = err.headers.get("Retry-After") if getattr(err, "headers", None) else None
+        return float(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+class EdgeGuard:
+    """Thermal / battery guardrails for on-device inference, from termux-battery-status.
+
+    Same thresholds and hysteresis as the Jarvis app's PowerGuard: "block" at block_temp_c or
+    at <= low_battery_pct while not charging (holds until resume_temp_c / resume_battery_pct or
+    charging); "throttle" (reported only) at throttle_temp_c. Unknown readings never block.
+    """
+
+    def __init__(self, throttle_temp_c=40.0, block_temp_c=45.0, resume_temp_c=42.0,
+                 low_battery_pct=15, resume_battery_pct=20):
+        if not resume_temp_c < block_temp_c or resume_battery_pct < low_battery_pct:
+            raise ValueError("resume thresholds must sit inside the block thresholds")
+        self.throttle_temp_c = throttle_temp_c
+        self.block_temp_c = block_temp_c
+        self.resume_temp_c = resume_temp_c
+        self.low_battery_pct = low_battery_pct
+        self.resume_battery_pct = resume_battery_pct
+        self._lock = threading.Lock()
+        self._hot = False
+        self._low = False
+
+    @classmethod
+    def from_env(cls):
+        return cls(
+            throttle_temp_c=_float_env("EDGE_THROTTLE_TEMP_C", 40),
+            block_temp_c=_float_env("EDGE_BLOCK_TEMP_C", 45),
+            resume_temp_c=_float_env("EDGE_RESUME_TEMP_C", 42),
+            low_battery_pct=_float_env("EDGE_LOW_BATTERY_PCT", 15),
+            resume_battery_pct=_float_env("EDGE_RESUME_BATTERY_PCT", 20),
+        )
+
+    @staticmethod
+    def _num(value):
+        if isinstance(value, bool):
+            return None
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _charging(bat):
+        plugged = str(bat.get("plugged") or "").upper()
+        status = str(bat.get("status") or "").upper()
+        if plugged.startswith("PLUGGED") or status in ("CHARGING", "FULL"):
+            return True
+        if plugged == "UNPLUGGED" or status in ("DISCHARGING", "NOT_CHARGING"):
+            return False
+        return None
+
+    def evaluate(self, bat):
+        bat = bat if isinstance(bat, dict) else {}
+        temp = self._num(bat.get("temperature"))
+        pct = self._num(bat.get("percentage"))
+        charging = self._charging(bat)
+        block, throttle = [], []
+        with self._lock:
+            if temp is None:
+                self._hot = False
+            elif temp >= self.block_temp_c:
+                self._hot = True
+            elif self._hot and temp <= self.resume_temp_c:
+                self._hot = False
+            if pct is None or charging is not False:
+                self._low = False
+            elif pct <= self.low_battery_pct:
+                self._low = True
+            elif self._low and pct >= self.resume_battery_pct:
+                self._low = False
+            hot, low = self._hot, self._low
+        if hot:
+            block.append(f"battery temperature {temp:.1f}C (blocks at {self.block_temp_c:g}, "
+                         f"resumes at {self.resume_temp_c:g})")
+        elif temp is not None and temp >= self.throttle_temp_c:
+            throttle.append(f"battery temperature {temp:.1f}C")
+        if low:
+            block.append(f"battery {pct:g}% and not charging")
+        level = "block" if block else ("throttle" if throttle else "ok")
+        return {
+            "level": level,
+            "local_inference_allowed": level != "block",
+            "reasons": block or throttle,
+            "readings": {"battery_temp_c": temp, "battery_pct": pct, "charging": charging},
+        }
+
+
+EDGE_GUARD = EdgeGuard.from_env()
+_BATTERY_CACHE = {"at": None, "value": None}
+_BATTERY_CACHE_LOCK = threading.Lock()
+BATTERY_CACHE_S = 30.0
+
+
+def cached_battery(clock=time.monotonic):
+    """termux-battery-status costs a termux-api round trip; the guard reuses a 30 s old reading."""
+    with _BATTERY_CACHE_LOCK:
+        now = clock()
+        at = _BATTERY_CACHE["at"]
+        if at is None or now - at >= BATTERY_CACHE_S or _BATTERY_CACHE["value"] is None:
+            _BATTERY_CACHE["value"] = get_battery()
+            _BATTERY_CACHE["at"] = now
+        return _BATTERY_CACHE["value"]
+
+
+def guard_decision():
+    return EDGE_GUARD.evaluate(cached_battery())
+
+
 def query_reflexive_model(prompt):
-    """Forward to the on-device reflexive model (REFLEXIVE_URL, port 9090)."""
+    """Forward to the on-device reflexive model (REFLEXIVE_URL, port 9090).
+
+    Returns None (caller uses the rule-based reply) when the guard blocks local inference,
+    when the breaker is open, or when the call fails.
+    """
+    if not guard_decision()["local_inference_allowed"]:
+        return None
+    if not REFLEXIVE_BREAKER.allow():
+        return None
     try:
         url = f"{REFLEXIVE_URL.rstrip('/')}/v1/chat/completions"
         payload = json.dumps({
@@ -241,12 +473,29 @@ def query_reflexive_model(prompt):
         req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=15) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-            choices = data.get("choices", [])
-            if choices:
-                return choices[0].get("message", {}).get("content", "")
-    except Exception:
-        pass
+        REFLEXIVE_BREAKER.success()
+        choices = data.get("choices", []) if isinstance(data, dict) else []
+        if choices:
+            return choices[0].get("message", {}).get("content", "")
+    except urllib.error.HTTPError as e:
+        # 503 + Retry-After is Jarvis saying "model not loaded" or "too hot": wait that long.
+        REFLEXIVE_BREAKER.failure(f"HTTP {e.code}", retry_after_s=_retry_after_header(e))
+    except Exception as e:
+        REFLEXIVE_BREAKER.failure(e)
     return None
+
+
+def health_details():
+    """Guard + dependency state for authorized /health callers."""
+    guard = guard_decision()
+    deps = {"reflexive": REFLEXIVE_BREAKER.snapshot(), "inbound_sync": SYNC_BREAKER.snapshot()}
+    return {
+        # The gateway always answers (rule-based fallback); degraded means the reflexive model
+        # cannot be used right now.
+        "degraded": guard["level"] == "block" or deps["reflexive"]["state"] == "open",
+        "guard": guard,
+        "dependencies": deps,
+    }
 
 
 def edge_agent_reply(message):
@@ -400,12 +649,14 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
     # StreamRequestHandler applies this as the socket timeout, so a stalled client is dropped.
     timeout = REQUEST_TIMEOUT
 
-    def _send_json(self, status_code, data):
+    def _send_json(self, status_code, data, headers=None):
         body = json.dumps(data, indent=2).encode("utf-8")
         self.send_response(status_code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("X-Content-Type-Options", "nosniff")
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
 
@@ -528,6 +779,7 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
                     "battery": {k: bat.get(k) for k in ("percentage", "health", "temperature", "status")},
                     "storage": get_disk_info(),
                 })
+                health.update(health_details())
             return self._send_json(200, health)
 
         if path == "/telemetry":
@@ -567,14 +819,28 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
             # codes included). The target is operator config only.
             if asked is not None and asked != target:
                 raise Invalid("target_url is fixed by INBOUND_SYNC_URL on the phone")
+            if not SYNC_BREAKER.allow():
+                # Target unreachable recently (Tailscale / Wi-Fi down): fail fast with a hint
+                # instead of a 5 s timeout per message.
+                retry = max(1, SYNC_BREAKER.retry_after())
+                return self._send_json(503, {"status": "unavailable", "synced": 0, "failed": 0,
+                                             "target": target, "retry_after_s": retry,
+                                             "error": SYNC_BREAKER.last_error},
+                                       headers={"Retry-After": str(retry)})
             synced = 0
             failed = 0
+            skipped = 0
+            unreachable = None
+            reached = False
             for m in get_inbound_sms(limit=10):
                 if not isinstance(m, dict):
                     continue
                 sender = m.get("number") or m.get("address") or m.get("sender") or m.get("from")
                 text = m.get("body") or m.get("message")
                 if not sender or not text:
+                    continue
+                if unreachable is not None:
+                    skipped += 1
                     continue
                 try:
                     req = urllib.request.Request(
@@ -583,15 +849,31 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
                         headers={"Content-Type": "application/json"},
                     )
                     with urllib.request.urlopen(req, timeout=5) as resp:
+                        reached = True
                         if resp.status in (200, 201):
                             synced += 1
                         else:
                             failed += 1
-                except Exception:
+                except urllib.error.HTTPError:
+                    reached = True  # the target answered; this message was refused
                     failed += 1
+                except Exception as e:
+                    # Connection refused / timeout / DNS: the rest would fail the same way.
+                    unreachable = e
+                    failed += 1
+            if unreachable is not None:
+                SYNC_BREAKER.failure(unreachable)
+            elif reached:
+                SYNC_BREAKER.success()
+            else:
+                SYNC_BREAKER.release()  # nothing was sent: no evidence either way
+            failed += skipped
             status = "ok" if failed == 0 else ("partial" if synced else "error")
-            return self._send_json(200 if failed == 0 else 502,
-                                   {"status": status, "synced": synced, "failed": failed, "target": target})
+            body = {"status": status, "synced": synced, "failed": failed, "target": target}
+            if unreachable is not None:
+                body["error"] = f"target unreachable: {str(unreachable)[:200]}"
+                body["retry_after_s"] = max(1, SYNC_BREAKER.retry_after())
+            return self._send_json(200 if failed == 0 else 502, body)
 
         if path == "/chat":
             msg = body.get("message", "")

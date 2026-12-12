@@ -30,7 +30,6 @@ class TelegramBot(
     companion object {
         private const val TAG = "TelegramBot"
         private const val POLL_TIMEOUT_SEC = 30
-        private const val ERROR_BACKOFF_MS = 5_000L
         private const val CONFLICT_BACKOFF_MS = 45_000L  // 45 seconds for 409 errors
     }
 
@@ -56,9 +55,19 @@ class TelegramBot(
     var isRunning = false
         private set
 
-    @Volatile
-    var lastError: String? = null
-        private set
+    // Polling errors back off 2 s -> 60 s (jittered) instead of retrying every 5 s forever;
+    // a network change (see onNetworkChanged) ends the wait at once.
+    private val loop = ReconnectLoop(
+        backoff = Backoff(initialMs = 2_000L, maxMs = 60_000L),
+        conflictDelayMs = CONFLICT_BACKOFF_MS,
+        isConflict = { it is ConflictException },
+        onFailure = { e, delayMs ->
+            if (e is ConflictException) Log.w(TAG, "${e.message}; backing off ${delayMs / 1000}s")
+            else Log.e(TAG, "Polling error: ${e.message}; retrying in ${delayMs}ms")
+        }
+    )
+
+    val lastError: String? get() = loop.lastError
 
     private var pollingJob: Job? = null
     private var offset = 0L
@@ -70,31 +79,31 @@ class TelegramBot(
     fun start(scope: CoroutineScope) {
         if (isRunning) return
         isRunning = true
-        lastError = null
         Log.d(TAG, "Starting Telegram bot polling")
 
         pollingJob = scope.launch(Dispatchers.IO) {
-            while (isActive && isRunning) {
-                try {
-                    val updates = fetchUpdates()
-                    for (update in updates) {
-                        processUpdate(update, scope)
-                    }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: ConflictException) {
-                    // Usually the OpenClaw gateway or pixel-agent polling the same token.
-                    lastError = e.message
-                    Log.w(TAG, "${e.message}; backing off ${CONFLICT_BACKOFF_MS / 1000}s")
-                    delay(CONFLICT_BACKOFF_MS)
-                } catch (e: Exception) {
-                    lastError = e.message
-                    Log.e(TAG, "Polling error: ${e.message}")
-                    delay(ERROR_BACKOFF_MS)
+            loop.run(keepGoing = { isRunning }) {
+                // 409 usually means the OpenClaw gateway or pixel-agent polls the same token.
+                val updates = fetchUpdates()
+                for (update in updates) {
+                    processUpdate(update, scope)
                 }
             }
         }
     }
+
+    /**
+     * The device's network came back or switched path (Wi-Fi <-> cellular, VPN up/down).
+     * Abandon a long poll that may be stuck on a dead socket and retry now.
+     */
+    fun onNetworkChanged() {
+        if (!isRunning) return
+        pollClient.dispatcher.cancelAll()
+        loop.wake()
+    }
+
+    /** Polling state for /health (no token, no URLs). */
+    fun diagnostics(): JSONObject = loop.diagnostics().apply { put("running", isRunning) }
 
     fun stop() {
         isRunning = false

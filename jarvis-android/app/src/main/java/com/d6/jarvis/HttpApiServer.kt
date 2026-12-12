@@ -17,6 +17,9 @@ import java.io.IOException
  *   GET  /health, /status           → { "ok", "ready", "degraded", "gateway": {…}, … } (see [HealthReport])
  *   POST /load-model                Trigger model load (no Telegram). Returns 202 while loading.
  *
+ * When the thermal/battery guard refuses local work, /infer, /v1/chat/completions and
+ * /load-model answer 503 with a `Retry-After` header (seconds).
+ *
  * Binds to loopback by default: the API is unauthenticated, and every documented
  * client (the Termux gateway, `adb forward`, `ssh -L`) connects via 127.0.0.1.
  */
@@ -25,7 +28,11 @@ class HttpApiServer(
     private val llmEngine: LlmEngine,
     host: String = DEFAULT_HOST,
     private val diagnostics: (() -> JSONObject)? = null,
-    private val onLoadModel: (() -> Unit)? = null
+    private val onLoadModel: (() -> Unit)? = null,
+    /** Thermal/battery guard (see [PowerGuard]): asked before each local generation. */
+    private val admitLocal: (() -> PowerGuard.Admission)? = null,
+    /** True while the guard blocks local inference (no model load, `local_available` false). */
+    private val localBlocked: (() -> Boolean)? = null
 ) : NanoHTTPD(host, port) {
 
     companion object {
@@ -64,7 +71,12 @@ class HttpApiServer(
             Log.w(TAG, "diagnostics failed: ${e.message}")
             null
         }
-        return jsonResponse(HealthReport.build(llmEngine.isReady, llmEngine.loadError, extra))
+        val blocked = try {
+            localBlocked?.invoke() ?: false
+        } catch (e: Exception) {
+            false
+        }
+        return jsonResponse(HealthReport.build(llmEngine.isReady, llmEngine.loadError, extra, blocked))
     }
 
     // ------------------------------------------------------------------
@@ -81,6 +93,9 @@ class HttpApiServer(
                     put("message", "Model already loaded")
                 }.toString()
             )
+        }
+        if (localBlocked?.invoke() == true) {
+            return guardRefused(PowerGuard.Admission(false, 60_000L, "Model load paused by the thermal/battery guard"))
         }
         if (onLoadModel == null) {
             return newFixedLengthResponse(
@@ -110,6 +125,7 @@ class HttpApiServer(
 
         if (prompt.isEmpty()) return badRequest("Missing 'prompt'")
         if (!llmEngine.isReady) return serviceUnavailable("Model not loaded")
+        refusal()?.let { return it }
 
         return try {
             val text = runBlocking { llmEngine.generate(prompt) }
@@ -145,6 +161,7 @@ class HttpApiServer(
         if (messages.isEmpty()) return badRequest("Empty messages")
 
         val prompt = llmEngine.buildChatPrompt(messages)
+        refusal()?.let { return it }
 
         return try {
             val text = runBlocking { llmEngine.generate(prompt) }
@@ -221,6 +238,21 @@ class HttpApiServer(
             Response.Status.SERVICE_UNAVAILABLE, JSON_TYPE,
             JSONObject().put("error", msg).toString()
         )
+
+    /** Asks the guard for a local generation slot; returns the 503 to send when refused. */
+    private fun refusal(): Response? {
+        val admission = admitLocal?.invoke() ?: return null
+        return if (admission.allowed) null else guardRefused(admission)
+    }
+
+    private fun guardRefused(a: PowerGuard.Admission): Response =
+        newFixedLengthResponse(
+            Response.Status.SERVICE_UNAVAILABLE, JSON_TYPE,
+            JSONObject().apply {
+                put("error", a.reason ?: "Local inference paused")
+                put("retry_after_ms", a.retryAfterMs)
+            }.toString()
+        ).apply { addHeader("Retry-After", PowerGuard.retryAfterSeconds(a.retryAfterMs).toString()) }
 
     private fun errorResponse(msg: String): Response =
         newFixedLengthResponse(
