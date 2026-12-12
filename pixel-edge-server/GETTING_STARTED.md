@@ -69,7 +69,7 @@ Start the **Jarvis** app so it listens on 9090 (skip `/load-model` if it crashes
 ./pixel-agent-v2
 ```
 
-You should see: `Gateway listening on http://0.0.0.0:18789`.
+You should see: `Gateway listening on http://127.0.0.1:18789` (loopback only; set `BIND_HOST` to bind elsewhere on purpose).
 
 ### Step 3: Test checkpoint
 
