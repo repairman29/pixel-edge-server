@@ -1,0 +1,104 @@
+name: Bug report
+description: Something in the gateway, the Jarvis app or the Termux scripts doesn't work.
+title: "[bug]: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. **Security problems don't go here.** Report them privately as
+        described in [SECURITY.md](https://github.com/repairman29/pixel-edge-server/blob/main/SECURITY.md).
+
+        **Never paste secrets:** bot tokens, `GATEWAY_TOKEN`, `HF_TOKEN`, SSH keys, or the
+        contents of `.env`, `~/.clawdbot/` or `~/.config/pixel-gateway/`. Redact them as `<redacted>`.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Python gateway (pixel-agent-v2/server.py)
+        - Rust gateway (pixel-agent-v2/src/main.rs)
+        - Jarvis Android app (jarvis-android)
+        - Termux boot / supervisor / keepalive scripts
+        - OpenClaw / clawdbot gateway setup
+        - Documentation
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run `...`
+        2. Send `curl ...`
+        3. See error
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs
+      description: >-
+        For example ~/jarvis-autoboot.log, ~/jarvis-keepalive.log, ~/gateway.log or `adb logcat`
+        output. Redact secrets first.
+      render: shell
+  - type: input
+    id: commit
+    attributes:
+      label: Commit SHA
+      description: Output of `git rev-parse --short HEAD`.
+      placeholder: "4742836"
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Device and OS build
+      placeholder: Pixel 8 Pro, GrapheneOS 2026112000 (or stock Android 16, build ...)
+    validations:
+      required: true
+  - type: dropdown
+    id: bind
+    attributes:
+      label: Gateway bind address
+      options:
+        - 127.0.0.1 (default)
+        - LAN / Tailscale IP
+        - 0.0.0.0
+        - Not applicable
+    validations:
+      required: true
+  - type: dropdown
+    id: auth
+    attributes:
+      label: Gateway bearer token
+      options:
+        - Set (token file or GATEWAY_TOKEN)
+        - Not set
+        - Not applicable
+  - type: dropdown
+    id: power
+    attributes:
+      label: Running as a 24/7 appliance?
+      description: See docs/APPLIANCE_DEPLOYMENT.md.
+      options:
+        - "Yes"
+        - "No"
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched existing issues and pull requests.
+          required: true
+        - label: I removed every token, key and personal phone number from this report.
+          required: true
