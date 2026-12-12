@@ -38,10 +38,12 @@
         </activity>
 
         <!-- Foreground service that runs everything -->
+        <!-- Not exported: only this app (MainActivity, BootReceiver) may start/stop it.
+             Exported, any installed app could stop Jarvis or restart it with its own bot token. -->
         <service
             android:name=".JarvisService"
             android:enabled="true"
-            android:exported="true"
+            android:exported="false"
             android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
