@@ -15,7 +15,7 @@ import java.net.URL
  * Executes tool calls from OpenClaw Gateway
  * Runs commands via Termux or Android shell
  */
-class ToolExecutor(private val context: Context) {
+class ToolExecutor(private val context: Context) : ToolRunner {
     
     companion object {
         private const val TAG = "ToolExecutor"
@@ -28,8 +28,8 @@ class ToolExecutor(private val context: Context) {
     /**
      * Execute tool call by name
      */
-    suspend fun execute(toolName: String, args: JSONObject): String = withContext(Dispatchers.IO) {
-        Log.d(TAG, "Executing tool: $toolName with args: $args")
+    override suspend fun execute(toolName: String, args: JSONObject): String = withContext(Dispatchers.IO) {
+        Log.d(TAG, "Executing tool: $toolName")
         
         try {
             when (toolName) {

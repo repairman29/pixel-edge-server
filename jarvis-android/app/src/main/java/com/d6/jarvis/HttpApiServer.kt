@@ -14,18 +14,24 @@ import java.io.IOException
  *
  *   POST /infer                     { "prompt": "..." }  → { "text": "..." }
  *   POST /v1/chat/completions       OpenAI-compatible     → OpenAI response shape
- *   GET  /health                    → { "ok": true, "ready": true/false }
+ *   GET  /health, /status           → { "ok", "ready", "degraded", "gateway": {…}, … } (see [HealthReport])
  *   POST /load-model                Trigger model load (no Telegram). Returns 202 while loading.
+ *
+ * Binds to loopback by default: the API is unauthenticated, and every documented
+ * client (the Termux gateway, `adb forward`, `ssh -L`) connects via 127.0.0.1.
  */
 class HttpApiServer(
     private val port: Int = 9192,
     private val llmEngine: LlmEngine,
+    host: String = DEFAULT_HOST,
+    private val diagnostics: (() -> JSONObject)? = null,
     private val onLoadModel: (() -> Unit)? = null
-) : NanoHTTPD("0.0.0.0", port) {
+) : NanoHTTPD(host, port) {
 
     companion object {
         private const val TAG = "HttpApiServer"
         private val JSON_TYPE = "application/json"
+        const val DEFAULT_HOST = "127.0.0.1"
     }
 
     override fun serve(session: IHTTPSession): Response {
@@ -36,7 +42,7 @@ class HttpApiServer(
         Log.d(TAG, "$method $path (raw: $rawUri)")
 
         return when {
-            method == Method.GET && path == "/health" -> handleHealth()
+            method == Method.GET && (path == "/health" || path == "/status") -> handleHealth()
             (method == Method.POST || method == Method.GET) && path == "/load-model" -> handleLoadModel()
             method == Method.POST && path == "/infer" -> handleInfer(session)
             method == Method.POST && path == "/v1/chat/completions" -> handleChatCompletions(session)
@@ -52,12 +58,13 @@ class HttpApiServer(
     // ------------------------------------------------------------------
 
     private fun handleHealth(): Response {
-        val body = JSONObject().apply {
-            put("ok", true)
-            put("ready", llmEngine.isReady)
-            put("error", llmEngine.loadError)
+        val extra = try {
+            diagnostics?.invoke()
+        } catch (e: Exception) {
+            Log.w(TAG, "diagnostics failed: ${e.message}")
+            null
         }
-        return jsonResponse(body)
+        return jsonResponse(HealthReport.build(llmEngine.isReady, llmEngine.loadError, extra))
     }
 
     // ------------------------------------------------------------------
