@@ -63,6 +63,54 @@
         android:textSize="13sp"
         android:layout_marginBottom="16dp" />
 
+    <!-- Gateway URL (default: pixel-agent-v2 server.py on 18790; 18789 = OpenClaw / Rust gateway) -->
+    <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="GATEWAY URL"
+        android:textSize="11sp"
+        android:textColor="#888888"
+        android:letterSpacing="0.1"
+        android:layout_marginBottom="6dp" />
+
+    <EditText
+        android:id="@+id/gatewayUrlInput"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:hint="http://127.0.0.1:18790"
+        android:textColor="#FFFFFF"
+        android:textColorHint="#444444"
+        android:background="#1E1E1E"
+        android:padding="12dp"
+        android:inputType="textUri"
+        android:fontFamily="monospace"
+        android:textSize="13sp"
+        android:layout_marginBottom="16dp" />
+
+    <!-- Gateway bearer token: output of `cat ~/.config/pixel-gateway/token` in Termux -->
+    <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="GATEWAY TOKEN (cat ~/.config/pixel-gateway/token)"
+        android:textSize="11sp"
+        android:textColor="#888888"
+        android:letterSpacing="0.1"
+        android:layout_marginBottom="6dp" />
+
+    <EditText
+        android:id="@+id/gatewayTokenInput"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:hint="blank = gateway auth off"
+        android:textColor="#FFFFFF"
+        android:textColorHint="#444444"
+        android:background="#1E1E1E"
+        android:padding="12dp"
+        android:inputType="textPassword"
+        android:fontFamily="monospace"
+        android:textSize="13sp"
+        android:layout_marginBottom="16dp" />
+
     <!-- Model Path -->
     <TextView
         android:layout_width="match_parent"

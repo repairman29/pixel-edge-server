@@ -17,6 +17,24 @@ A fully autonomous AI assistant running on Google Pixel 8 Pro using on-device LL
                         └──────────────────┘
 ```
 
+
+## Gateway connection (URL + token)
+
+The app sends chat to a gateway in Termux. Two fields on the main screen control it; they are
+saved in the app's private storage and used on every start (including after reboot):
+
+- **GATEWAY URL**, default `http://127.0.0.1:18790`: the pixel-agent-v2 Python gateway
+  (`pixel-edge-server/pixel-agent-v2/server.py`). Enter `18789` for the OpenClaw / clawdbot or
+  Rust gateway. Only loopback addresses (`127.0.0.1`, `localhost`, `[::1]`) or a bare port are
+  accepted: the token travels over cleartext HTTP.
+- **GATEWAY TOKEN**: the gateway's bearer token. If the gateway has auth on, in Termux run
+  `cat ~/.config/pixel-gateway/token` and paste the output here. Leave blank if auth is off. Blank
+  falls back to `jarvis.gatewayApiKey` in `local.properties` (build time). The app sends
+  `Authorization: Bearer <token>` on every gateway request; a wrong or missing token shows as
+  an HTTP 401 message telling you to paste it.
+
+Unit tests for the URL/token handling (`GatewayConfig.kt`) are in `app/src/test/`; CI runs them.
+
 ## Components
 
 ### 1. Android App (`com.d6.jarvis`)

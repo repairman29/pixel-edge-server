@@ -12,15 +12,26 @@ import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 /**
- * HTTP client for OpenClaw Gateway (clawdbot)
- * Connects to the gateway running in Termux on port 18789
- * Handles chat completions and tool execution
+ * HTTP client for the gateway running in Termux: by default the pixel-agent-v2 Python gateway
+ * on 127.0.0.1:18790 (OpenClaw / clawdbot and the Rust gateway use 18789; see GatewayConfig).
+ * Sends `Authorization: Bearer <token>` on every request when a token is configured.
+ * Handles chat completions and tool execution.
  */
 class GatewayClient(
-    private val baseUrl: String = "http://127.0.0.1:18789",
+    val baseUrl: String = GatewayConfig.DEFAULT_URL,
     private val toolExecutor: ToolExecutor,
-    private val apiKey: String? = null
+    token: String? = null
 ) {
+    private val authHeader: String? = GatewayConfig.authorizationHeader(token)
+
+    /** True when a token was supplied but cannot be sent as a header (e.g. contains a newline). */
+    val tokenRejected: Boolean = !token.isNullOrEmpty() && authHeader == null
+
+    val hasToken: Boolean get() = authHeader != null
+
+    private fun Request.Builder.withAuth(): Request.Builder =
+        apply { authHeader?.let { header("Authorization", it) } }
+
     companion object {
         private const val TAG = "GatewayClient"
         private const val TIMEOUT_SECONDS = 60L
@@ -46,6 +57,7 @@ class GatewayClient(
             val request = Request.Builder()
                 .url("$baseUrl/health")
                 .get()
+                .withAuth()
                 .build()
 
             client.newCall(request).execute().use { response ->
@@ -157,12 +169,8 @@ class GatewayClient(
             .url("$baseUrl/v1/chat/completions")
             .post(requestBody)
             .header("Content-Type", "application/json")
-        
-        // Add API key if provided
-        if (!apiKey.isNullOrEmpty()) {
-            requestBuilder.header("Authorization", "Bearer $apiKey")
-        }
-        
+            .withAuth()
+
         val request = requestBuilder.build()
 
         return try {
@@ -171,7 +179,7 @@ class GatewayClient(
                     val body = response.body?.string() ?: "{}"
                     JSONObject(body)
                 } else {
-                    JSONObject().put("error", "HTTP ${response.code}: ${response.message}")
+                    JSONObject().put("error", GatewayConfig.describeHttpError(response.code, response.message))
                 }
             }
         } catch (e: Exception) {

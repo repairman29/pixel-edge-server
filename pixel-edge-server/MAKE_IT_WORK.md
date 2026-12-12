@@ -1,6 +1,6 @@
 # What to Do to Make the Pixel Edge Server Work
 
-End state: **Telegram → Jarvis app → OpenClaw gateway (Termux) → LLM (Jarvis HTTP :9090 or local NPU)**. The app talks to the gateway on port 18789; the gateway uses the app’s HTTP API on 9090 for the LLM.
+End state: **Telegram → Jarvis app → OpenClaw gateway (Termux) → LLM (Jarvis HTTP :9090 or local NPU)**. The app talks to the gateway on port 18789; the gateway uses the app’s HTTP API on 9090 for the LLM. **Set the app's GATEWAY URL field to `18789` for this setup:** the app now defaults to 18790, the pixel-agent-v2 Python gateway (`server.py`).
 
 ---
 
@@ -101,7 +101,7 @@ Replace `YOUR_TELEGRAM_BOT_TOKEN` with the token from BotFather. Use the same to
    cd ~/openclaw
    node bin/openclaw gateway --bind 127.0.0.1 --port 18789
    ```
-   Leave this running. The Jarvis app will connect to `127.0.0.1:18789` for chat and tools.
+   Leave this running. In the Jarvis app, set GATEWAY URL to `18789` (the default, 18790, is the Python gateway), and the app will connect to `127.0.0.1:18789` for chat and tools.
 
 3. **Use Telegram**  
    Message your bot (e.g. @jarvis2_pixel_bot). Try:
@@ -137,7 +137,7 @@ Use one bot token for both OpenClaw config and Jarvis app.
 ## 6. Troubleshooting
 
 - **“Gateway unavailable” in Jarvis**  
-  Start the OpenClaw gateway in Termux (step 3.2) and leave it running. Jarvis only connects to 127.0.0.1:18789.
+  Start the OpenClaw gateway in Termux (step 3.2) and leave it running. Jarvis connects only to the loopback URL in its GATEWAY URL field (`18789` for OpenClaw).
 
 - **Gateway won’t start**  
   - Ensure Jarvis is running first (9090).  

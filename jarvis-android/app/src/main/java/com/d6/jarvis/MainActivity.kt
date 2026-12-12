@@ -11,6 +11,7 @@ import java.util.*
 /**
  * Main UI:
  *  - Telegram bot token input
+ *  - Gateway URL + gateway token (bearer token from Termux)
  *  - Model path input
  *  - Start / Stop button
  *  - Live scrolling status log
@@ -18,7 +19,7 @@ import java.util.*
 class MainActivity : AppCompatActivity() {
 
     companion object {
-        private const val PREFS = "jarvis_prefs"
+        private const val PREFS = GatewayConfig.PREFS
         private const val PREF_TOKEN = "telegram_token"
         private const val PREF_MODEL_PATH = "model_path"
     }
@@ -28,6 +29,8 @@ class MainActivity : AppCompatActivity() {
 
     // Views (using direct findViewById for zero dependencies)
     private lateinit var tokenInput: EditText
+    private lateinit var gatewayUrlInput: EditText
+    private lateinit var gatewayTokenInput: EditText
     private lateinit var modelPathInput: EditText
     private lateinit var startStopButton: Button
     private lateinit var statusLog: TextView
@@ -62,6 +65,8 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
 
         tokenInput = findViewById(R.id.tokenInput)
+        gatewayUrlInput = findViewById(R.id.gatewayUrlInput)
+        gatewayTokenInput = findViewById(R.id.gatewayTokenInput)
         modelPathInput = findViewById(R.id.modelPathInput)
         startStopButton = findViewById(R.id.startStopButton)
         statusLog = findViewById(R.id.statusLog)
@@ -71,6 +76,10 @@ class MainActivity : AppCompatActivity() {
         // Restore saved values (or use defaults)
         val defaultToken = BuildConfig.TELEGRAM_BOT_TOKEN
         tokenInput.setText(prefs.getString(PREF_TOKEN, defaultToken))
+        gatewayUrlInput.setText(
+            prefs.getString(GatewayConfig.PREF_GATEWAY_URL, GatewayConfig.DEFAULT_URL)
+        )
+        gatewayTokenInput.setText(prefs.getString(GatewayConfig.PREF_GATEWAY_TOKEN, ""))
         modelPathInput.setText(
             prefs.getString(PREF_MODEL_PATH, LlmEngine.DEFAULT_MODEL_PATH)
         )
@@ -111,10 +120,24 @@ class MainActivity : AppCompatActivity() {
                 return
             }
 
-            // Save settings
+            val gatewayUrl = GatewayConfig.normalizeUrl(gatewayUrlInput.text.toString())
+            if (gatewayUrl == null) {
+                appendLog("⚠️ Gateway URL must be a 127.0.0.1 / localhost address or a port, e.g. 18790")
+                return
+            }
+            val gatewayToken = gatewayTokenInput.text.toString().trim()
+            if (gatewayToken.isNotEmpty() && !GatewayConfig.isValidToken(gatewayToken)) {
+                appendLog("⚠️ Gateway token has spaces or control characters; paste it again")
+                return
+            }
+            gatewayUrlInput.setText(gatewayUrl)
+
+            // Save settings (app-private SharedPreferences; JarvisService and BootReceiver read them)
             prefs.edit()
                 .putString(PREF_TOKEN, token)
                 .putString(PREF_MODEL_PATH, modelPath)
+                .putString(GatewayConfig.PREF_GATEWAY_URL, gatewayUrl)
+                .putString(GatewayConfig.PREF_GATEWAY_TOKEN, gatewayToken)
                 .apply()
 
             if (token.isEmpty()) {
@@ -142,6 +165,8 @@ class MainActivity : AppCompatActivity() {
         )
         updateDot(running)
         tokenInput.isEnabled = !running
+        gatewayUrlInput.isEnabled = !running
+        gatewayTokenInput.isEnabled = !running
         modelPathInput.isEnabled = !running
     }
 
