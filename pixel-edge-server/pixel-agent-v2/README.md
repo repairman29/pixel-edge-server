@@ -45,6 +45,7 @@ All runtime is on the Pixel: no Mac in the loop.
 - **REFLEXIVE_MODEL**, default `gemma-3b`; override if your backend expects a different model name.
 - **PORT**, gateway listen port (default 18789).
 - **BIND_HOST** (or `--bind <host>`), listen address, default `127.0.0.1`. Set `0.0.0.0` only on purpose: it exposes `/chat` on Wi-Fi / cellular / Tailscale, and the gateway prints a warning.
+- **GATEWAY_ALLOWED_HOSTS** / **GATEWAY_ALLOWED_ORIGINS**, comma-separated extras. The Rust gateway sends no CORS headers and answers 403 unless the `Host` header is `127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>` or the bound address (DNS-rebinding guard), and unless any `Origin` header is same-origin. Add a host here if you reach it by name (e.g. a Tailscale MagicDNS name with `BIND_HOST` set).
 
 ## 503 / Jarvis crashes
 
@@ -79,7 +80,12 @@ docstring. Short version:
   `GET /health` stays open and reports `"auth": "bearer"` or `"off"`; with auth on it shows
   battery, storage and uptime only to a caller that sends the token. To turn auth on:
   `mkdir -p ~/.config/pixel-gateway && head -c 32 /dev/urandom | base64 > ~/.config/pixel-gateway/token && chmod 600 ~/.config/pixel-gateway/token`. No restart needed: the file is re-read on every request.
+- Every connection has a socket timeout (`GATEWAY_TIMEOUT`, default 30 s), so a client that stalls
+  mid-request cannot hold a thread forever; a body shorter than its `Content-Length` is a 400.
+  `BIND_HOST=::1` (IPv6 loopback) works.
 - Camera output is confined to `CAMERA_DIRS` (default `/sdcard`), `.jpg`/`.jpeg` names only.
 - `/inbound/sync` posts only to `INBOUND_SYNC_URL` (default `http://127.0.0.1:8795/incoming`).
 
-Tests run on the Mac with every Termux call mocked: `pytest -q tests/`.
+Tests run on the Mac with every Termux call mocked: `pytest -q tests/`. Rust: `cargo test --locked`,
+`cargo clippy --locked --all-targets -- -D warnings`, `cargo audit`. CI runs all of these
+(`.github/workflows/ci.yml`).

@@ -15,6 +15,7 @@ pkg update && pkg install python pip
 cd ~/pixel-agent   # or copy pixel-agent/ from repo to device
 pip install -r requirements.txt
 export TELEGRAM_TOKEN="your_bot_token"
+export TELEGRAM_ALLOWED_USERS="123456789"   # your numeric Telegram user ID (ask @userinfobot)
 export JARVIS_URL="http://127.0.0.1:9090"   # default
 python3 agent.py
 ```
@@ -30,7 +31,23 @@ adb push pixel-edge-server/pixel-agent /sdcard/jarvis/pixel-agent
 
 - **/start**, Short help.
 - **/status**, Check if Jarvis HTTP API is reachable.
-- **!shell &lt;cmd&gt;**, Run a shell command in Termux (e.g. `!shell ls ~`).
+- **!shell &lt;cmd&gt;**, Run a shell command in Termux (e.g. `!shell ls ~`). Only for user IDs in `TELEGRAM_ALLOWED_USERS`.
+
+## Access control
+
+Anyone who finds a bot's username can message it. Set `TELEGRAM_ALLOWED_USERS` to a
+comma-separated list of numeric Telegram user IDs:
+
+- **Set:** the bot answers only those users and ignores everyone else; `!shell` works for them.
+- **Unset or empty:** anyone can chat with Jarvis through the bot, and `!shell` is **disabled**
+  for everyone (an open `!shell` is remote code execution on the phone).
+
+## Tests
+
+```bash
+pip install -r requirements.txt pytest
+python3 -m pytest -q tests/
+```
 - **Any other message**, Sent to Jarvis (on-device LLM) and the reply is sent back.
 
 ## Running in the background
