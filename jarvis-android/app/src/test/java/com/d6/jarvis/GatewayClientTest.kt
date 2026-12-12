@@ -165,6 +165,35 @@ class GatewayClientTest {
     }
 
     @Test
+    fun `token that is not a valid header value is never sent and does not crash`() = runBlocking {
+        // OkHttp throws IllegalArgumentException on a header value with a newline; a token
+        // pasted with an embedded line break must not take the request path down.
+        server.enqueue(MockResponse().setResponseCode(200))
+        val c = client(apiKey = "abc\ndef")
+        assertTrue(c.tokenRejected)
+        assertFalse(c.hasToken)
+        assertTrue(c.checkHealth())
+        assertNull(server.takeRequest().getHeader("Authorization"))
+    }
+
+    @Test
+    fun `401 tells the user where to get the token`() = runBlocking {
+        server.enqueue(MockResponse().setResponseCode(200))
+        server.enqueue(MockResponse().setResponseCode(401))
+        val c = client(apiKey = "wrong")
+        c.checkHealth()
+        val reply = c.chat(userMsg)
+        assertTrue(reply, reply.contains("pixel-gateway/token"))
+        assertTrue(c.lastError!!.contains("GATEWAY TOKEN"))
+    }
+
+    @Test
+    fun `default base url is the python gateway port`() {
+        val c = GatewayClient(toolRunner = runner)
+        assertEquals("http://127.0.0.1:18790", c.url)
+    }
+
+    @Test
     fun `diagnostics never include the api key`() = runBlocking {
         server.enqueue(MockResponse().setResponseCode(200))
         val c = client(apiKey = "s3cret")

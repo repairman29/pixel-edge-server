@@ -64,3 +64,20 @@ jobs:
           exit $rc
       - name: shellcheck (errors only)
         run: git ls-files '*.sh' | xargs shellcheck -S error
+
+  android-unit:
+    # All Jarvis app JVM unit tests (app/src/test) without the Android SDK or Gradle:
+    # kotlinc + JUnit, android.util.Log stubbed. The full Gradle/APK build is not run in CI.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/jarvis-jvm-tests
+          key: jarvis-jvm-tests-${{ hashFiles('jarvis-android/scripts/run-jvm-unit-tests.sh') }}
+      - name: Run app unit tests
+        run: jarvis-android/scripts/run-jvm-unit-tests.sh

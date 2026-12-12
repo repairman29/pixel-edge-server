@@ -14,7 +14,8 @@ import kotlinx.coroutines.*
  * The heart of everything.
  *
  * Foreground service that:
- *  1. Connects to OpenClaw Gateway in Termux (port 18789) and keeps probing it
+ *  1. Connects to the gateway in Termux (URL + token from settings; default
+ *     127.0.0.1:18790) and keeps probing it
  *     (see [GatewayHealthMonitor]) so it reconnects when the gateway restarts
  *  2. Falls back to local MediaPipe LLM if gateway unavailable
  *  3. Starts the HTTP API server (port 9090)
@@ -34,8 +35,6 @@ class JarvisService : Service() {
         private const val NOTIF_CHANNEL_ID = "jarvis_channel"
         private const val NOTIF_ID = 1001
         private const val HTTP_PORT = 9090
-        private const val GATEWAY_URL = "http://127.0.0.1:18789"
-        private val GATEWAY_API_KEY = BuildConfig.GATEWAY_API_KEY
         private val TELEGRAM_ACCESS = TelegramAccess.parse(BuildConfig.TELEGRAM_ALLOWED_USERS)
 
         const val EXTRA_TOKEN = "telegram_token"
@@ -102,7 +101,7 @@ class JarvisService : Service() {
         
         // Initialize components
         toolExecutor = ToolExecutor(applicationContext)
-        gatewayClient = GatewayClient(GATEWAY_URL, toolExecutor, GATEWAY_API_KEY)
+        gatewayClient = buildGatewayClient()
         availableTools = gatewayClient.getTools()
         llmEngine = LlmEngine(applicationContext)
         termuxBridge = TermuxBridge(applicationContext)
@@ -119,6 +118,10 @@ class JarvisService : Service() {
                 val modelPath = intent.getStringExtra(EXTRA_MODEL_PATH)
                     ?: LlmEngine.DEFAULT_MODEL_PATH
 
+                // Settings may have changed since onCreate (service kept alive by START_STICKY).
+                gatewayClient.shutdown()
+                gatewayClient = buildGatewayClient()
+
                 startForeground(NOTIF_ID, buildNotification("Starting…"), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
                 acquireWakeLock()
                 serviceScope.launch { boot(token, modelPath) }
@@ -129,6 +132,18 @@ class JarvisService : Service() {
             }
         }
         return START_STICKY
+    }
+
+    /** Gateway URL + token from the app's private prefs, falling back to defaults. */
+    private fun buildGatewayClient(): GatewayClient {
+        val prefs = getSharedPreferences(GatewayConfig.PREFS, Context.MODE_PRIVATE)
+        val url = GatewayConfig.normalizeUrl(prefs.getString(GatewayConfig.PREF_GATEWAY_URL, null))
+            ?: GatewayConfig.DEFAULT_URL
+        val token = GatewayConfig.resolveToken(
+            prefs.getString(GatewayConfig.PREF_GATEWAY_TOKEN, null),
+            BuildConfig.GATEWAY_API_KEY
+        )
+        return GatewayClient(url, toolExecutor, token)
     }
 
     override fun onDestroy() {
@@ -148,14 +163,17 @@ class JarvisService : Service() {
         updateNotification("Initializing services…")
 
         // 1. Check gateway availability
-        broadcast("Checking OpenClaw Gateway…")
+        broadcast("Checking gateway at ${gatewayClient.url}…")
+        if (gatewayClient.tokenRejected) {
+            broadcast("⚠️ Gateway token contains spaces or control characters; sending none")
+        }
         val gatewayAvailable = gatewayClient.checkHealth()
         
         if (gatewayAvailable) {
             broadcast("✓ Gateway connected (OpenClaw)")
             broadcast("✓ Loaded ${availableTools.size} tools")
         } else {
-            broadcast("⚠️ Gateway unavailable - JARVIS needs OpenClaw gateway running on port 18789 (retrying in background)")
+            broadcast("⚠️ Gateway unavailable - start it in Termux at ${gatewayClient.url} (retrying in background)")
             updateNotification("⚠️ Waiting for OpenClaw gateway…")
         }
         startGatewayMonitor(gatewayAvailable)
@@ -257,11 +275,11 @@ class JarvisService : Service() {
         if (lastAnnouncedGateway == available) return
         lastAnnouncedGateway = available
         if (available) {
-            Log.i(TAG, "gateway_state=up url=$GATEWAY_URL")
+            Log.i(TAG, "gateway_state=up url=${gatewayClient.url}")
             broadcast("✓ Gateway reconnected (OpenClaw)")
             updateNotification("🟢 Running — Gateway reconnected")
         } else {
-            Log.w(TAG, "gateway_state=down url=$GATEWAY_URL error=${gatewayClient.lastError}")
+            Log.w(TAG, "gateway_state=down url=${gatewayClient.url} error=${gatewayClient.lastError}")
             broadcast("⚠️ Gateway offline — using local fallback when loaded, retrying in background")
             updateNotification("⚠️ Gateway offline — retrying…")
         }
@@ -324,7 +342,8 @@ class JarvisService : Service() {
                 buildString {
                     append("🔗 Gateway Status\n")
                     append("================\n")
-                    append("URL: $GATEWAY_URL\n")
+                    append("URL: ${gatewayClient.url}\n")
+                    append("Token: ${if (gatewayClient.hasToken) "set" else "none"}\n")
                     append("Available: ${if (available) "✓" else "✗"}\n")
                     append("Tools loaded: $tools\n")
                     append("Preferred mode: ${if (preferGateway) "Gateway" else "Local LLM"}\n")

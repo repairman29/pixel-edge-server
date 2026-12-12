@@ -24,12 +24,13 @@ fun interface ToolRunner {
 class GatewayUnavailableException(message: String, cause: Throwable? = null) : IOException(message, cause)
 
 /**
- * HTTP client for OpenClaw Gateway (clawdbot)
- * Connects to the gateway running in Termux on port 18789
- * Handles chat completions and tool execution
+ * HTTP client for the gateway running in Termux: by default the pixel-agent-v2 Python gateway
+ * on 127.0.0.1:18790 (OpenClaw / clawdbot and the Rust gateway use 18789; see GatewayConfig).
+ * Sends `Authorization: Bearer <apiKey>` on every request when a usable token is configured.
+ * Handles chat completions and tool execution.
  */
 class GatewayClient(
-    private val baseUrl: String = "http://127.0.0.1:18789",
+    private val baseUrl: String = GatewayConfig.DEFAULT_URL,
     private val toolRunner: ToolRunner,
     private val apiKey: String? = null,
     private val client: OkHttpClient = defaultHttpClient(),
@@ -91,8 +92,16 @@ class GatewayClient(
         lastError = error
     }
 
+    // Validated once: a token with spaces/control characters would make OkHttp throw.
+    private val authHeader: String? = GatewayConfig.authorizationHeader(apiKey)
+
+    /** True when a token was supplied but cannot be sent as a header (e.g. contains a newline). */
+    val tokenRejected: Boolean = !apiKey.isNullOrEmpty() && authHeader == null
+
+    val hasToken: Boolean get() = authHeader != null
+
     private fun Request.Builder.withAuth(): Request.Builder = apply {
-        if (!apiKey.isNullOrEmpty()) header("Authorization", "Bearer $apiKey")
+        authHeader?.let { header("Authorization", it) }
     }
 
     /** Structured snapshot for health endpoints. Never includes the API key. */
@@ -206,8 +215,8 @@ class GatewayClient(
                     }
                     response.code == 401 || response.code == 403 -> {
                         // Gateway is up; our credentials are wrong. Don't flip availability.
-                        lastError = "chat HTTP ${response.code} (check jarvis.gatewayApiKey)"
-                        JSONObject().put("error", "Gateway rejected credentials (HTTP ${response.code})")
+                        lastError = "chat HTTP ${response.code} (check GATEWAY TOKEN in the app)"
+                        JSONObject().put("error", GatewayConfig.describeHttpError(response.code, response.message))
                     }
                     else -> JSONObject().put("error", "HTTP ${response.code}: ${response.message}")
                 }

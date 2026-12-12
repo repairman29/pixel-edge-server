@@ -14,9 +14,9 @@ to build and test it. Setup for Termux, SSH and models is in [README.md](README.
 ┌──────────────────────── Pixel (one device, shared loopback) ────────────────────────┐
 │                                                                                       │
 │  Jarvis app (com.d6.jarvis)                       Termux                              │
-│  ┌──────────────────────────────┐   HTTP 18789   ┌──────────────────────────────┐     │
-│  │ JarvisService (foreground)   │──────────────▶ │ OpenClaw / clawdbot gateway   │     │
-│  │  ├ GatewayClient             │  /health       │  (owns Telegram when it's up) │     │
+│  ┌──────────────────────────────┐ HTTP 18790/89  ┌──────────────────────────────┐     │
+│  │ JarvisService (foreground)   │──────────────▶ │ server.py :18790 (default) or │     │
+│  │  ├ GatewayClient             │  /health       │ OpenClaw/clawdbot :18789      │     │
 │  │  ├ GatewayHealthMonitor      │  /v1/chat/…    └──────────────┬───────────────┘     │
 │  │  ├ LlmEngine (MediaPipe)     │                               │ LLM calls           │
 │  │  ├ TelegramBot (fallback)    │   HTTP 9090 (127.0.0.1 only)  │                     │
@@ -41,14 +41,18 @@ to build and test it. Setup for Termux, SSH and models is in [README.md](README.
 
 | Port | Who listens | Bind |
 |---|---|---|
-| 18789 | OpenClaw/clawdbot gateway (Termux) | set by the gateway |
+| 18790 | pixel-agent-v2 Python gateway `server.py` (Termux): the app's default | `127.0.0.1` |
+| 18789 | OpenClaw/clawdbot or Rust gateway (Termux) | set by the gateway |
 | 9090 | Jarvis `HttpApiServer` | `127.0.0.1` (the API is unauthenticated) |
 
 To reach 9090 from a computer, use `adb forward tcp:9090 tcp:9090` or
 `ssh -L 9090:localhost:9090 …`. Both arrive on loopback.
 
-> `pixel-agent-v2/server.py` defaults to port 18790, not 18789. If you run it instead
-> of clawdbot, the app's `GATEWAY_URL` (in `JarvisService.kt`) has to match.
+> The app's gateway is set at runtime in the **GATEWAY URL** field (default
+> `http://127.0.0.1:18790`, i.e. `server.py`; enter `18789` for OpenClaw/clawdbot). Only
+> loopback URLs are accepted (`GatewayConfig.normalizeUrl`). The bearer token goes in
+> **GATEWAY TOKEN**: paste `cat ~/.config/pixel-gateway/token` from Termux. Both are stored
+> in the app-private `jarvis_prefs` and read on every service start.
 
 ## Resilience: what happens when things go away
 
@@ -67,8 +71,8 @@ app log and the notification.
 502/503/504 marks the gateway unavailable at once and raises
 `GatewayUnavailableException`. If the local model is loaded, the message is answered
 locally. If not, the user gets a clear "gateway offline, reconnecting" reply instead
-of an error string. 401/403 does not mark the gateway down: it means the key is wrong
-(`jarvis.gatewayApiKey`).
+of an error string. 401/403 does not mark the gateway down: it means the token is wrong
+or missing (GATEWAY TOKEN in the app; the reply says where to get it).
 
 **Which backend answers** (`BackendRouter`):
 
@@ -101,7 +105,7 @@ Load it with `!use local` in Telegram or `POST /load-model`.
   "prefer_gateway": true,
   "active_backend": "gateway",   // gateway | local | none
   "gateway": {
-    "url": "http://127.0.0.1:18789",
+    "url": "http://127.0.0.1:18790",
     "available": true,
     "auth_configured": true,
     "consecutive_failures": 0,
@@ -134,7 +138,9 @@ either).
 - **`JarvisService` is not exported.** Other apps can't start it with their own
   token or stop it.
 - Secrets (`jarvis.telegramToken`, `jarvis.gatewayApiKey`) live in `local.properties`
-  (gitignored) and end up in `BuildConfig`. Don't commit them.
+  (gitignored) and end up in `BuildConfig`. Don't commit them. `jarvis.gatewayApiKey` is
+  only the fallback when the GATEWAY TOKEN field is blank; prefer the field, which keeps the
+  token out of the APK.
 
 ### `local.properties` example
 
@@ -151,6 +157,7 @@ jarvis.telegramAllowedUsers=123456789
 cd jarvis-android
 ./gradlew assembleDebug          # APK
 ./gradlew testDebugUnitTest      # JVM unit tests (no device needed)
+scripts/run-jvm-unit-tests.sh    # same tests, no Android SDK or Gradle (what CI runs)
 ```
 
 Unit tests live in `app/src/test/java/com/d6/jarvis/`. They cover the gateway

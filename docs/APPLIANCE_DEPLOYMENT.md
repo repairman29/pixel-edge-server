@@ -186,6 +186,12 @@ power on → unlock once (credential-encrypted storage) →
                            └─ every 300 s: pixel-jarvis-keepalive.sh
 ```
 
+**Point the Jarvis app at the gateway you run.** The app's GATEWAY URL field defaults to
+`http://127.0.0.1:18790` (the Python gateway, `server.py`). This appliance stack runs the
+OpenClaw/clawdbot gateway on 18789, so open the app once, set GATEWAY URL to `18789`, and fill
+GATEWAY TOKEN if that gateway requires one. Both settings are saved and reused by `BootReceiver`
+on every boot.
+
 To install the boot hook, follow `pixel-edge-server/PIXEL_JARVIS_BOOT.md`. In short:
 
 ```bash
@@ -228,6 +234,8 @@ curl -s -o /dev/null -w 'gateway  %{http_code}\n' http://127.0.0.1:18789/
 curl -s -o /dev/null -w 'chat     %{http_code}\n' http://127.0.0.1:18888/
 curl -s -o /dev/null -w 'proxy    %{http_code}\n' http://127.0.0.1:11434/api/tags
 curl -s http://127.0.0.1:9090/health; echo          # Jarvis: {"ok":true,"ready":...}
+#    ...and its "gateway" block shows the URL the app uses and whether it's reachable:
+#    expect "url": "http://127.0.0.1:18789" (this stack) and "available": true
 curl -s http://127.0.0.1:18790/health; echo         # Python gateway, if you run it
 
 # 4. Keepalive is reporting healthy
@@ -265,6 +273,8 @@ adb shell "ss -ltn 2>/dev/null || netstat -ltn"
 | No `jarvis-boot.log` entry since the reboot | Termux:Boot never ran (not opened once, signer mismatch, or phone still in BFU) | Open Termux:Boot once; reinstall from the matching source; unlock the phone |
 | Keepalive log shows a restart every 5 minutes | Gateway crashes on start | `tail ~/gateway.log ~/chat-server.log`; check that `~/JARVIS` exists (autoboot exits if it's missing) |
 | Stack dies a few minutes after the screen turns off | Doze or phantom killer | Sections 4.2 and 4.3 |
+| Jarvis `/health` shows `"gateway": {"available": false}` while `:18789` answers | The app's GATEWAY URL is the default `127.0.0.1:18790`, not this stack's 18789 | Open the app, set GATEWAY URL to `18789`, restart the service |
+| Jarvis replies "HTTP 401: gateway rejected the credentials (token)" | Gateway has auth on; the app has no or a wrong token | Paste `cat ~/.config/pixel-gateway/token` (or the gateway's own token) into GATEWAY TOKEN |
 | Jarvis `/health` doesn't answer after boot | No saved `model_path`, so `BootReceiver` skips the start | Open the app once and start the service |
 | `temperature` above 45 °C, slow replies | Thermal throttling | Section 3: airflow, less local inference |
 
