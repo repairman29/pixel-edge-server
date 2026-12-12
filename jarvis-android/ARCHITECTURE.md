@@ -37,6 +37,9 @@ to build and test it. Setup for Termux, SSH and models is in [README.md](README.
 | `ReconnectLoop` | `ReconnectLoop.kt` | Telegram long-poll retry loop: backoff, 409 handling, wake on network change |
 | `NetworkWatcher` + `NetworkSnapshot` | `NetworkWatcher.kt`, `NetworkSnapshot.kt` | Follows the default network (Wi-Fi, cellular, VPN/Tailscale) |
 | `PowerGuard` + `DeviceSensors` | `PowerGuard.kt`, `DeviceSensors.kt` | Thermal / battery guardrails for on-device inference |
+| `ModelSlot` | `ModelSlot.kt` | Owns the native model: one load and one generation at a time, timeouts, safe close |
+| `RequestGuard` | `RequestGuard.kt` | Browser hardening for the unauthenticated `:9090` API |
+| `StartCommand` + `BootSequencer` | `ServiceLifecycle.kt` | Start/stop/restart decisions and one-at-a-time boot |
 | `HttpApiServer` + `HealthReport` | `HttpApiServer.kt`, `HealthReport.kt` | Local OpenAI-compatible API and health endpoint on `127.0.0.1:9090` |
 | `ToolExecutor` | `ToolExecutor.kt` | Runs the tools the gateway asks for (shell, files, …) |
 
@@ -109,7 +112,39 @@ unavailable, so chat goes to the gateway if it's up. `/infer`, `/v1/chat/complet
 changes are announced in the app log and notification.
 
 The local model is not loaded automatically (it has crashed the app on some builds).
-Load it with `!use local` in Telegram or `POST /load-model`.
+Load it with `!use local` in Telegram or `POST /load-model`. Both load the model path set in
+the app (they used to always load the default path), and a second request while a load is
+running is answered "already loading" instead of starting another load.
+
+**Local inference limits** (`ModelSlot`):
+
+| Situation | Telegram reply | HTTP (`/infer`, `/v1/chat/completions`) |
+|---|---|---|
+| Another reply is generating for > 30 s | "busy, try again in 30s" | `503` + `Retry-After: 30` |
+| A reply takes > 120 s | "didn't answer within 120s" | `504` |
+| Model not loaded / unloaded | offline message | `503` |
+
+A timed-out generation keeps running natively (MediaPipe calls can't be interrupted) and holds
+the model until it ends, so the model is never used by two requests at once. Stopping the
+service, or reloading the model, while a reply is generating closes the native model only after
+that reply finishes. Closing it mid-generation crashed the process.
+
+**Service lifecycle and crash recovery** (`JarvisService`, `StartCommand`, `BootSequencer`):
+
+- After Android kills the process, the `START_STICKY` restart arrives with a null intent. The
+  service now boots from the saved settings; before, it matched no branch and sat there with no
+  HTTP API and no bot.
+- A second Start (button tapped twice, boot receiver plus the activity, changed settings)
+  cancels the running boot, stops the old bot, HTTP server and monitors, then boots once. Before,
+  it ran a second Telegram poller on the same token (409 conflicts forever) and leaked a wakelock.
+- Start after Stop recreates the coroutine scope instead of launching into a cancelled one.
+  Stop then onDestroy shuts down once.
+- An uncaught error in any service coroutine is logged and shown in the app; it no longer
+  kills the process.
+- If `startForeground` is refused (Android 12+ background-start limits), the service stops
+  cleanly instead of crashing in a loop.
+- `BootReceiver` also starts the service after an app update (`MY_PACKAGE_REPLACED`), and stays
+  quiet on boot and update after the user pressed Stop.
 
 ## Health & diagnostics
 

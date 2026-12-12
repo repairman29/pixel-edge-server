@@ -294,7 +294,9 @@ adb shell "ss -ltn 2>/dev/null || netstat -ltn"
 | Stack dies a few minutes after the screen turns off | Doze or phantom killer | Sections 4.2 and 4.3 |
 | Jarvis `/health` shows `"gateway": {"available": false}` while `:18789` answers | The app's GATEWAY URL is the default `127.0.0.1:18790`, not this stack's 18789 | Open the app, set GATEWAY URL to `18789`, restart the service |
 | Jarvis replies "HTTP 401: gateway rejected the credentials (token)" | Gateway has auth on; the app has no or a wrong token | Paste `cat ~/.config/pixel-gateway/token` (or the gateway's own token) into GATEWAY TOKEN |
-| Jarvis `/health` doesn't answer after boot | No saved `model_path`, so `BootReceiver` skips the start | Open the app once and start the service |
+| Jarvis `/health` doesn't answer after boot or after an app update | The service was stopped from the app (it then stays off on boot / update), or it was never started | Open the app once and press Start |
+| `/infer` or Telegram says the local model is busy (503) or didn't answer in time (504) | A long reply is still generating; generations run one at a time | Wait for `Retry-After`; use shorter prompts or the gateway |
+| `curl http://<name>:9090/...` answers 403 | The Jarvis API only accepts loopback `Host` names (DNS-rebinding guard) | Use `127.0.0.1` / `localhost` (any port works with `adb forward`) |
 | `temperature` above 45 °C, slow replies | Thermal throttling | Section 3: airflow, less local inference |
 | Jarvis `/health` shows `"guard": {"level": "block"}` / replies "Local inference paused" | Phone too hot, or battery low and unplugged | Cool it down or plug it in; it resumes on its own (section 3) |
 | Gateway `/health` shows `"dependencies": {"inbound_sync": {"state": "open"}}` | The sync target (usually over Tailscale) is unreachable | Check `tailscale status`; `/inbound/sync` answers 503 + `Retry-After` until the back-off ends |

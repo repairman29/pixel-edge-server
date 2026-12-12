@@ -5,12 +5,13 @@ import android.util.Log
 import com.google.mediapipe.tasks.genai.llminference.LlmInference
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.util.concurrent.Semaphore
 
 /**
  * Wraps MediaPipe LlmInference with dual backend support (CPU & GPU/NPU).
- * Thread-safe: one inference at a time.
  * Auto-detects and uses GPU/NPU when available, falls back to CPU.
+ *
+ * The native model lives in a [ModelSlot]: one generation at a time, bounded queue wait and
+ * generation timeout, one load at a time, and never closed while a generation is running on it.
  */
 class LlmEngine(private val context: Context) {
 
@@ -18,7 +19,11 @@ class LlmEngine(private val context: Context) {
         private const val TAG = "LlmEngine"
         const val DEFAULT_MODEL_PATH = "/data/local/tmp/llm/model.task"
         const val MAX_TOKENS = 512
-        
+        /** How long a request waits for the model to finish someone else's reply. */
+        const val QUEUE_TIMEOUT_MS = 30_000L
+        /** How long a request waits for its own reply (CPU generation of 512 tokens can be slow). */
+        const val GENERATION_TIMEOUT_MS = 120_000L
+
         enum class BackendPreference {
             AUTO,      // Try GPU first, fallback to CPU
             CPU,       // Force CPU only
@@ -26,12 +31,16 @@ class LlmEngine(private val context: Context) {
         }
     }
 
-    private var llm: LlmInference? = null
-    private val lock = Semaphore(1)
+    private val slot = ModelSlot<LlmInference>(
+        closeModel = { it.close() },
+        queueTimeoutMs = QUEUE_TIMEOUT_MS,
+        generationTimeoutMs = GENERATION_TIMEOUT_MS
+    )
 
-    @Volatile
-    var isReady = false
-        private set
+    val isReady: Boolean get() = slot.isLoaded
+
+    /** A load is in progress; a second one would be refused. */
+    val isLoading: Boolean get() = slot.isLoading
 
     @Volatile
     var loadError: String? = null
@@ -44,99 +53,80 @@ class LlmEngine(private val context: Context) {
     /**
      * Load the model with automatic backend detection.
      * Uses GPU/NPU if available, otherwise falls back to CPU.
+     *
+     * @return false when a load is already running (nothing new was started), true otherwise.
+     * @throws Exception when every backend failed ([loadError] says why).
      */
     suspend fun initialize(
         modelPath: String = DEFAULT_MODEL_PATH,
         preference: BackendPreference = BackendPreference.AUTO
-    ) = withContext(Dispatchers.IO) {
+    ): Boolean = withContext(Dispatchers.IO) {
         Log.d(TAG, "Loading model from $modelPath with preference: $preference")
-        isReady = false
-        loadError = null
-        activeBackend = null
-
-        when (preference) {
-            BackendPreference.CPU -> initializeWithBackend(modelPath, LlmInference.Backend.CPU)
-            BackendPreference.GPU -> initializeWithBackend(modelPath, LlmInference.Backend.GPU)
-            BackendPreference.AUTO -> initializeAuto(modelPath)
-        }
-    }
-
-    /**
-     * Try GPU/NPU first, then fallback to CPU.
-     */
-    private fun initializeAuto(modelPath: String) {
-        // Try GPU/NPU first
-        try {
-            Log.d(TAG, "Attempting to initialize with GPU/NPU backend...")
-            initializeWithBackend(modelPath, LlmInference.Backend.GPU)
-            Log.d(TAG, "Successfully initialized with GPU/NPU backend")
-            return
-        } catch (e: Exception) {
-            Log.w(TAG, "GPU/NPU initialization failed: ${e.message}, falling back to CPU")
-        }
-
-        // Fallback to CPU
-        try {
-            Log.d(TAG, "Attempting to initialize with CPU backend...")
-            initializeWithBackend(modelPath, LlmInference.Backend.CPU)
-            Log.d(TAG, "Successfully initialized with CPU backend")
-        } catch (e: Exception) {
-            loadError = "Failed to initialize with both GPU and CPU: ${e.message}"
-            Log.e(TAG, loadError!!, e)
-            throw e
-        }
-    }
-
-    /**
-     * Initialize with specific backend.
-     */
-    private fun initializeWithBackend(modelPath: String, backend: LlmInference.Backend) {
-        try {
-            Log.d(TAG, "Configuring for ${if (backend == LlmInference.Backend.GPU) "GPU/NPU" else "CPU"} execution")
-
-            val options = LlmInference.LlmInferenceOptions.builder()
-                .setModelPath(modelPath)
-                .setMaxTokens(MAX_TOKENS)
-                .setPreferredBackend(backend)
-                .build()
-
-            llm?.close()
-            llm = LlmInference.createFromOptions(context, options)
-            activeBackend = backend
-            isReady = true
-            
-            val backendName = when (backend) {
-                LlmInference.Backend.GPU -> "GPU/NPU"
-                LlmInference.Backend.CPU -> "CPU"
-                else -> "UNKNOWN"
+        var backend: LlmInference.Backend? = null
+        val result = try {
+            slot.load {
+                val backends = when (preference) {
+                    BackendPreference.CPU -> listOf(LlmInference.Backend.CPU)
+                    BackendPreference.GPU -> listOf(LlmInference.Backend.GPU)
+                    BackendPreference.AUTO -> listOf(LlmInference.Backend.GPU, LlmInference.Backend.CPU)
+                }
+                var last: Exception? = null
+                for (b in backends) {
+                    try {
+                        val created = create(modelPath, b)
+                        backend = b
+                        return@load created
+                    } catch (e: Exception) {
+                        Log.w(TAG, "${b.name} initialization failed: ${e.message}")
+                        last = e
+                    }
+                }
+                throw last ?: IllegalStateException("no backend")
             }
-            Log.d(TAG, "Model loaded successfully with $backendName backend")
-            
         } catch (e: Exception) {
-            loadError = "Failed to initialize with ${backend.name}: ${e.message}"
+            loadError = "Failed to initialize (${preference.name}): ${e.message}"
             Log.e(TAG, loadError!!, e)
             throw e
         }
+        when (result) {
+            ModelSlot.LoadResult.ALREADY_LOADING -> {
+                Log.d(TAG, "Model load already in progress; not starting another")
+                false
+            }
+            ModelSlot.LoadResult.DISCARDED -> {
+                Log.d(TAG, "Engine shut down while loading; discarded the new model")
+                true
+            }
+            ModelSlot.LoadResult.LOADED -> {
+                loadError = null // a failed GPU attempt must not linger once CPU works
+                activeBackend = backend
+                Log.d(TAG, "Model loaded with ${backend?.name} backend")
+                true
+            }
+        }
+    }
+
+    private fun create(modelPath: String, backend: LlmInference.Backend): LlmInference {
+        Log.d(TAG, "Configuring for ${if (backend == LlmInference.Backend.GPU) "GPU/NPU" else "CPU"} execution")
+        val options = LlmInference.LlmInferenceOptions.builder()
+            .setModelPath(modelPath)
+            .setMaxTokens(MAX_TOKENS)
+            .setPreferredBackend(backend)
+            .build()
+        return LlmInference.createFromOptions(context, options)
     }
 
     /**
-     * Generate a response for [prompt]. Suspends until complete.
-     * Serialized — concurrent callers queue up.
+     * Generate a response for [prompt]. Serialized: concurrent callers queue up, but only for
+     * [QUEUE_TIMEOUT_MS] ([ModelBusyException]); a reply that takes longer than
+     * [GENERATION_TIMEOUT_MS] raises [ModelTimeoutException].
      */
-    suspend fun generate(prompt: String): String = withContext(Dispatchers.IO) {
-        val engine = llm ?: throw IllegalStateException("LLM not initialized")
-
-        lock.acquire()
-        try {
-            Log.d(TAG, "Generating for prompt (${prompt.length} chars) using ${activeBackend?.name ?: "unknown"} backend")
-            val startTime = System.currentTimeMillis()
-            val result = engine.generateResponse(prompt)
-            val duration = System.currentTimeMillis() - startTime
-            Log.d(TAG, "Generation done (${result.length} chars) in ${duration}ms")
-            result
-        } finally {
-            lock.release()
-        }
+    suspend fun generate(prompt: String): String = slot.run { engine ->
+        Log.d(TAG, "Generating for prompt (${prompt.length} chars) using ${activeBackend?.name ?: "unknown"} backend")
+        val startTime = System.currentTimeMillis()
+        val result = engine.generateResponse(prompt)
+        Log.d(TAG, "Generation done (${result.length} chars) in ${System.currentTimeMillis() - startTime}ms")
+        result
     }
 
     /**
@@ -172,10 +162,9 @@ class LlmEngine(private val context: Context) {
         return sb.toString()
     }
 
+    /** Unloads the model; a generation in progress finishes first, then the model is closed. */
     fun shutdown() {
-        llm?.close()
-        llm = null
-        isReady = false
+        slot.close()
         activeBackend = null
     }
 }

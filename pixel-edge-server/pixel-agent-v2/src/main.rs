@@ -9,6 +9,15 @@
 //! rebinding, and a request carrying an Origin header must be same-origin (or listed in
 //! GATEWAY_ALLOWED_ORIGINS). Before this, `CorsLayer::permissive()` let any web page open in a
 //! browser on the phone, or on a Mac with `adb forward`, drive /chat and read the replies.
+//!
+//! Bearer token (same sources as server.py): GATEWAY_TOKEN, else the file GATEWAY_TOKEN_FILE
+//! (default ~/.config/pixel-gateway/token), re-read per request so rotation needs no restart.
+//! When set, every route except GET / and GET /health needs `Authorization: Bearer <token>`
+//! (scheme case-insensitive, constant-time compare). Without one, any app on the phone can use
+//! /chat through the loopback port, so set it.
+//!
+//! Timeouts: REFLEXIVE_TIMEOUT_SECS (default 60) for Jarvis, HF_TIMEOUT_SECS (default 30) for
+//! the Hugging Face fallback, so a hung backend costs at most their sum per request.
 
 use axum::{
     extract::{Request, State},
@@ -63,6 +72,33 @@ fn reflexive_url() -> String {
     std::env::var("REFLEXIVE_URL").unwrap_or_else(|_| "http://127.0.0.1:9090".to_string())
 }
 
+/// Seconds from env `name`, else `default` (also for 0 or junk: a zero timeout is never meant).
+fn env_secs(name: &str, default: u64) -> u64 {
+    parse_secs(std::env::var(name).ok().as_deref(), default)
+}
+
+fn parse_secs(value: Option<&str>, default: u64) -> u64 {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(default)
+}
+
+/// Readable reason for a non-2xx answer from Jarvis. Jarvis sends `{"error": "..."}` (model not
+/// loaded, busy, thermal guard, timeout); fall back to the raw body, truncated.
+fn describe_jarvis_error(status: u16, body: &str) -> String {
+    let detail = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
+        .unwrap_or_else(|| body.trim().to_string());
+    if status == 503 && detail.contains("Model not loaded") {
+        return "Jarvis: model not loaded yet. Open the app, wait for the model to load, then try again."
+            .to_string();
+    }
+    let detail: String = detail.chars().take(300).collect();
+    format!("Jarvis returned {}: {}", status, detail)
+}
+
 fn reflexive_model() -> String {
     std::env::var("REFLEXIVE_MODEL").unwrap_or_else(|_| "gemma-3b".to_string())
 }
@@ -71,7 +107,10 @@ async fn call_reflexive(user_message: &str) -> Result<String, String> {
     let base = reflexive_url().trim_end_matches('/').to_string();
     let url = format!("{}/v1/chat/completions", base);
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(60))
+        .timeout(std::time::Duration::from_secs(env_secs(
+            "REFLEXIVE_TIMEOUT_SECS",
+            60,
+        )))
         .build()
         .map_err(|e| e.to_string())?;
     let body = ChatCompletionRequest {
@@ -91,12 +130,7 @@ async fn call_reflexive(user_message: &str) -> Result<String, String> {
     let status = res.status();
     let text = res.text().await.unwrap_or_default();
     if !status.is_success() {
-        let msg = if status.as_u16() == 503 && text.contains("Model not loaded") {
-            "Jarvis: model not loaded yet. Open the app, wait for the model to load, then try again."
-        } else {
-            text.as_str()
-        };
-        return Err(format!("Jarvis returned {}: {}", status, msg));
+        return Err(describe_jarvis_error(status.as_u16(), &text));
     }
     let data: ChatCompletionResponse =
         serde_json::from_str(&text).map_err(|e| format!("Invalid Jarvis response: {}", e))?;
@@ -115,7 +149,14 @@ async fn call_reflexive(user_message: &str) -> Result<String, String> {
     })
 }
 
-async fn chat(Json(body): Json<ChatRequest>) -> Json<ChatResponse> {
+async fn chat(Json(body): Json<ChatRequest>) -> Response {
+    if body.message.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "status": "error", "error": "missing message" })),
+        )
+            .into_response();
+    }
     let reply = match call_reflexive(&body.message).await {
         Ok(r) => r,
         Err(ref e) => {
@@ -126,7 +167,7 @@ async fn chat(Json(body): Json<ChatRequest>) -> Json<ChatResponse> {
             }
         }
     };
-    Json(ChatResponse { reply })
+    Json(ChatResponse { reply }).into_response()
 }
 
 /// Hugging Face Inference API fallback when Jarvis is down (free tier; set HF_TOKEN).
@@ -134,7 +175,10 @@ async fn call_hf_fallback(user_message: &str) -> Result<String, String> {
     let token = std::env::var("HF_TOKEN").map_err(|_| "HF_TOKEN not set")?;
     let model = std::env::var("HF_MODEL").unwrap_or_else(|_| "google/gemma-2-2b-it".to_string());
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(90))
+        .timeout(std::time::Duration::from_secs(env_secs(
+            "HF_TIMEOUT_SECS",
+            30,
+        )))
         .build()
         .map_err(|e| e.to_string())?;
     let url = format!("https://api-inference.huggingface.co/models/{}", model);
@@ -217,11 +261,71 @@ fn csv_env(name: &str) -> Vec<String> {
         .collect()
 }
 
-/// Host / Origin allowlists, fixed at startup from the bound address and env.
-#[derive(Debug, Clone)]
+const DEFAULT_TOKEN_FILE: &str = "~/.config/pixel-gateway/token";
+
+/// The bearer token, or None when auth is off. GATEWAY_TOKEN wins; else GATEWAY_TOKEN_FILE
+/// (default ~/.config/pixel-gateway/token), trimmed. Read on every call (rotation).
+fn gateway_token() -> Option<String> {
+    if let Some(t) = std::env::var("GATEWAY_TOKEN")
+        .ok()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+    {
+        return Some(t);
+    }
+    let path = token_file_path(
+        std::env::var("GATEWAY_TOKEN_FILE").ok().as_deref(),
+        std::env::var("HOME").ok().as_deref(),
+    );
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+}
+
+fn token_file_path(configured: Option<&str>, home: Option<&str>) -> String {
+    let p = configured
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .unwrap_or(DEFAULT_TOKEN_FILE);
+    match (p.strip_prefix("~/"), home) {
+        (Some(rest), Some(h)) => format!("{}/{}", h.trim_end_matches('/'), rest),
+        _ => p.to_string(),
+    }
+}
+
+/// Constant-time byte comparison (only the length can leak).
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Does an Authorization header value carry `token`? Scheme is case-insensitive (RFC 7235).
+fn bearer_matches(header: Option<&str>, token: &str) -> bool {
+    let Some(value) = header.map(str::trim) else {
+        return false;
+    };
+    let Some((scheme, supplied)) = value.split_once(char::is_whitespace) else {
+        return false;
+    };
+    let supplied = supplied.trim();
+    scheme.eq_ignore_ascii_case("bearer")
+        && !supplied.is_empty()
+        && !token.is_empty()
+        && ct_eq(supplied.as_bytes(), token.as_bytes())
+}
+
+type TokenSource = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
+/// Host / Origin allowlists, fixed at startup from the bound address and env, plus the bearer
+/// token source.
+#[derive(Clone)]
 struct Guard {
     hosts: HashSet<String>,
     origins: HashSet<String>,
+    token: TokenSource,
 }
 
 impl Guard {
@@ -243,6 +347,28 @@ impl Guard {
         Guard {
             hosts,
             origins: extra_origins.into_iter().collect(),
+            token: Arc::new(|| None),
+        }
+    }
+
+    fn with_token(mut self, token: TokenSource) -> Self {
+        self.token = token;
+        self
+    }
+
+    /// None = allowed; Some(reason) = reject with 401. GET / and GET /health stay open.
+    fn check_auth(
+        &self,
+        method: &str,
+        path: &str,
+        authorization: Option<&str>,
+    ) -> Option<&'static str> {
+        let token = (self.token)().filter(|t| !t.is_empty())?;
+        let public = (method == "GET" || method == "HEAD") && (path == "/" || path == "/health");
+        if public || bearer_matches(authorization, &token) {
+            None
+        } else {
+            Some("unauthorized: missing or invalid bearer token")
         }
     }
 
@@ -272,6 +398,15 @@ async fn guard_mw(State(guard): State<Arc<Guard>>, req: Request, next: Next) -> 
     if let Some(reason) = guard.check(host, origin) {
         return (
             StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "status": "error", "error": reason })),
+        )
+            .into_response();
+    }
+    let auth = h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
+    if let Some(reason) = guard.check_auth(req.method().as_str(), req.uri().path(), auth) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer")],
             Json(serde_json::json!({ "status": "error", "error": reason })),
         )
             .into_response();
@@ -312,7 +447,17 @@ async fn main() {
         addr,
         csv_env("GATEWAY_ALLOWED_HOSTS"),
         csv_env("GATEWAY_ALLOWED_ORIGINS"),
-    );
+    )
+    .with_token(Arc::new(gateway_token));
+    if gateway_token().is_none() {
+        eprintln!(
+            "note: no GATEWAY_TOKEN and no token file at {}; any app on the phone can use /chat.",
+            token_file_path(
+                std::env::var("GATEWAY_TOKEN_FILE").ok().as_deref(),
+                std::env::var("HOME").ok().as_deref()
+            )
+        );
+    }
     let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(l) => l,
         Err(e) => {
@@ -493,5 +638,196 @@ mod tests {
             "{}",
             preflight
         );
+    }
+
+    // --- bearer token -------------------------------------------------------------
+
+    fn token_guard(token: &str) -> Guard {
+        let t = token.to_string();
+        loopback_guard().with_token(Arc::new(move || Some(t.clone())))
+    }
+
+    #[test]
+    fn ct_eq_compares_bytes() {
+        assert!(ct_eq(b"s3cret", b"s3cret"));
+        assert!(!ct_eq(b"s3cret", b"s3creT"));
+        assert!(!ct_eq(b"s3cret", b"s3cret-longer"));
+        assert!(ct_eq(b"", b""));
+    }
+
+    #[test]
+    fn bearer_scheme_is_case_insensitive_and_strict_otherwise() {
+        for ok in [
+            "Bearer s3cret",
+            "bearer s3cret",
+            "BEARER  s3cret ",
+            "Bearer\ts3cret",
+        ] {
+            assert!(bearer_matches(Some(ok), "s3cret"), "{:?}", ok);
+        }
+        for bad in [
+            "",
+            "Bearer",
+            "Bearer ",
+            "Basic s3cret",
+            "s3cret",
+            "Bearer s3cre",
+            "Bearer s3cret2",
+            "Bearers3cret",
+            "Token s3cret",
+        ] {
+            assert!(!bearer_matches(Some(bad), "s3cret"), "{:?}", bad);
+        }
+        assert!(!bearer_matches(None, "s3cret"));
+        assert!(!bearer_matches(Some("Bearer "), ""));
+    }
+
+    #[test]
+    fn auth_off_without_a_token() {
+        let g = loopback_guard();
+        assert_eq!(g.check_auth("POST", "/chat", None), None);
+        let empty = loopback_guard().with_token(Arc::new(|| Some(String::new())));
+        assert_eq!(empty.check_auth("POST", "/chat", None), None);
+    }
+
+    #[test]
+    fn auth_on_protects_chat_but_not_liveness() {
+        let g = token_guard("s3cret");
+        assert!(g.check_auth("POST", "/chat", None).is_some());
+        assert!(g
+            .check_auth("POST", "/chat", Some("Bearer wrong"))
+            .is_some());
+        assert_eq!(g.check_auth("POST", "/chat", Some("Bearer s3cret")), None);
+        assert_eq!(g.check_auth("GET", "/", None), None);
+        assert_eq!(g.check_auth("GET", "/health", None), None);
+        assert_eq!(g.check_auth("HEAD", "/health", None), None);
+        // Only GET/HEAD of the two liveness routes are public.
+        assert!(g.check_auth("POST", "/health", None).is_some());
+        assert!(g.check_auth("GET", "/chat", None).is_some());
+        assert!(g.check_auth("GET", "/health/x", None).is_some());
+    }
+
+    #[test]
+    fn token_file_path_expands_home() {
+        assert_eq!(
+            token_file_path(None, Some("/data/home")),
+            "/data/home/.config/pixel-gateway/token"
+        );
+        assert_eq!(
+            token_file_path(None, Some("/data/home/")),
+            "/data/home/.config/pixel-gateway/token"
+        );
+        assert_eq!(token_file_path(Some(" /etc/tok "), Some("/h")), "/etc/tok");
+        assert_eq!(token_file_path(Some("~/t"), Some("/h")), "/h/t");
+        assert_eq!(token_file_path(Some(""), None), DEFAULT_TOKEN_FILE);
+    }
+
+    #[test]
+    fn timeouts_parse_with_safe_defaults() {
+        assert_eq!(parse_secs(None, 60), 60);
+        assert_eq!(parse_secs(Some(" 120 "), 60), 120);
+        assert_eq!(parse_secs(Some("0"), 60), 60);
+        assert_eq!(parse_secs(Some("-5"), 60), 60);
+        assert_eq!(parse_secs(Some("soon"), 60), 60);
+    }
+
+    #[test]
+    fn jarvis_errors_are_readable() {
+        assert!(
+            describe_jarvis_error(503, r#"{"error":"Model not loaded"}"#)
+                .contains("model not loaded yet")
+        );
+        assert_eq!(
+            describe_jarvis_error(
+                503,
+                r#"{"error":"Local inference paused: battery temperature 46.0°C","retry_after_ms":60000}"#
+            ),
+            "Jarvis returned 503: Local inference paused: battery temperature 46.0°C"
+        );
+        assert_eq!(
+            describe_jarvis_error(504, r#"{"error":"Local model did not answer within 120s"}"#),
+            "Jarvis returned 504: Local model did not answer within 120s"
+        );
+        assert_eq!(
+            describe_jarvis_error(500, "  boom \n"),
+            "Jarvis returned 500: boom"
+        );
+        let long = "x".repeat(1000);
+        assert_eq!(
+            describe_jarvis_error(500, &long).len(),
+            "Jarvis returned 500: ".len() + 300
+        );
+    }
+
+    async fn serve_with(guard: Guard) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app(guard)).await.unwrap() });
+        addr
+    }
+
+    fn chat_req(port: u16, auth: Option<&str>, body: &str) -> String {
+        let auth = auth
+            .map(|a| format!("Authorization: {}\r\n", a))
+            .unwrap_or_default();
+        format!(
+            "POST /chat HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            port, auth, body.len(), body
+        )
+    }
+
+    #[tokio::test]
+    async fn http_bearer_token_enforced_end_to_end() {
+        let base = loopback_guard();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let guard = Guard {
+            hosts: Guard::new(addr, vec![], vec![]).hosts,
+            ..base
+        }
+        .with_token(Arc::new(|| Some("s3cret".to_string())));
+        tokio::spawn(async move { axum::serve(listener, app(guard)).await.unwrap() });
+        let port = addr.port();
+
+        let health = raw(
+            addr,
+            format!(
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+                port
+            ),
+        )
+        .await;
+        assert!(health.starts_with("http/1.1 200"), "{}", health);
+
+        let anon = raw(addr, chat_req(port, None, r#"{"message":"hi"}"#)).await;
+        assert!(anon.starts_with("http/1.1 401"), "{}", anon);
+        assert!(anon.contains("www-authenticate: bearer"), "{}", anon);
+        assert!(!anon.contains("s3cret"));
+
+        let wrong = raw(
+            addr,
+            chat_req(port, Some("Bearer nope"), r#"{"message":"hi"}"#),
+        )
+        .await;
+        assert!(wrong.starts_with("http/1.1 401"), "{}", wrong);
+
+        // Right token gets past auth; an empty message is then refused by the handler
+        // (no network call to Jarvis or Hugging Face in tests).
+        let empty = raw(
+            addr,
+            chat_req(port, Some("bearer s3cret"), r#"{"message":"  "}"#),
+        )
+        .await;
+        assert!(empty.starts_with("http/1.1 400"), "{}", empty);
+        assert!(empty.contains("missing message"), "{}", empty);
+    }
+
+    #[tokio::test]
+    async fn http_host_guard_runs_before_auth() {
+        // Port 0 binds anywhere; the Host below is foreign whatever the port is.
+        let g = loopback_guard().with_token(Arc::new(|| Some("t".into())));
+        let addr = serve_with(g).await;
+        let r = raw(addr, "POST /chat HTTP/1.1\r\nHost: evil.example\r\nAuthorization: Bearer t\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string()).await;
+        assert!(r.starts_with("http/1.1 403"), "{}", r);
     }
 }

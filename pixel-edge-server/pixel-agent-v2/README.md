@@ -35,7 +35,7 @@ adb push target/aarch64-unknown-linux-gnu/release/pixel-agent-v2 /sdcard/jarvis/
    ./pixel-agent-v2
    ```
    Gateway listens on `127.0.0.1:18789` (loopback only; `adb forward` reaches it); it talks to Jarvis at `127.0.0.1:9090` on the same device.
-5. **Chat** from the native app (when built) or from Termux: `curl -s -X POST http://127.0.0.1:18789/chat -H "Content-Type: application/json" -d '{"message":"hi"}'`
+5. **Chat** from the native app (when built) or from Termux: `curl -s -X POST http://127.0.0.1:18789/chat -H "Content-Type: application/json" -d '{"message":"hi"}'` (add `-H "Authorization: Bearer $(cat ~/.config/pixel-gateway/token)"` once a token is set)
 
 All runtime is on the Pixel: no Mac in the loop.
 
@@ -45,6 +45,8 @@ All runtime is on the Pixel: no Mac in the loop.
 - **REFLEXIVE_MODEL**, default `gemma-3b`; override if your backend expects a different model name.
 - **PORT**, gateway listen port (default 18789).
 - **BIND_HOST** (or `--bind <host>`), listen address, default `127.0.0.1`. Set `0.0.0.0` only on purpose: it exposes `/chat` on Wi-Fi / cellular / Tailscale, and the gateway prints a warning.
+- **GATEWAY_TOKEN** / **GATEWAY_TOKEN_FILE** (default `~/.config/pixel-gateway/token`), bearer token, the same one `server.py` uses. When set, `/chat` needs `Authorization: Bearer <token>`; `GET /` and `GET /health` stay open. Without one, any app on the phone can use `/chat`, and the gateway prints a note at startup.
+- **REFLEXIVE_TIMEOUT_SECS** (default 60) and **HF_TIMEOUT_SECS** (default 30), how long `/chat` waits for Jarvis and then for the optional Hugging Face fallback (`HF_TOKEN`). Jarvis's own errors (model not loaded, busy, thermal guard, its 120 s generation timeout) come back as readable `[Error: …]` replies.
 - **GATEWAY_ALLOWED_HOSTS** / **GATEWAY_ALLOWED_ORIGINS**, comma-separated extras. The Rust gateway sends no CORS headers and answers 403 unless the `Host` header is `127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>` or the bound address (DNS-rebinding guard), and unless any `Origin` header is same-origin. Add a host here if you reach it by name (e.g. a Tailscale MagicDNS name with `BIND_HOST` set).
 
 ## 503 / Jarvis crashes

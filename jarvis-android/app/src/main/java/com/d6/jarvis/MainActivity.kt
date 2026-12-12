@@ -107,6 +107,8 @@ class MainActivity : AppCompatActivity() {
     private fun onStartStopClicked() {
         if (isRunning) {
             // Stop
+            // Remember the user's choice: no auto-start on the next boot / app update.
+            prefs.edit().putBoolean(StartCommand.PREF_SERVICE_ENABLED, false).apply()
             JarvisService.stop(this)
             setRunningState(false)
             appendLog("Stop requested…")
@@ -138,6 +140,7 @@ class MainActivity : AppCompatActivity() {
                 .putString(PREF_MODEL_PATH, modelPath)
                 .putString(GatewayConfig.PREF_GATEWAY_URL, gatewayUrl)
                 .putString(GatewayConfig.PREF_GATEWAY_TOKEN, gatewayToken)
+                .putBoolean(StartCommand.PREF_SERVICE_ENABLED, true)
                 .apply()
 
             if (token.isEmpty()) {
