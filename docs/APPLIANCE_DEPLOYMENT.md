@@ -27,6 +27,11 @@ names on your own phone.
 exists **and** both `:18789` and `:18888` return HTTP 200. This replaces cron, so it works
 without `crontab` (see `pixel-edge-server/PIXEL_JARVIS_BOOT.md`).
 
+Consecutive restarts back off exponentially: the first is immediate, then the keepalive waits
+300 s, 600 s, 1200 s, … up to 1 h between restarts (`KEEPALIVE_BASE_S`, `KEEPALIVE_MAX_S`). One
+healthy check resets it. State is kept in `~/.jarvis-keepalive.state`; delete it to force an
+immediate restart on the next check.
+
 ## 2. Battery: charging limits for 24/7 power
 
 A lithium-ion cell that sits at 100 % charge and warm ages fastest. A phone that stays plugged in
@@ -95,8 +100,21 @@ inference.
   `pixel-jarvis-autoboot.sh` sets the primary model to `ollama/Granite 4.0 Helper 1B`, a small
   local model served through the `:11434 → :8889` proxy, so every reply runs on the phone. (The
   Groq model in `PIXEL_JARVIS_BOOT.md` describes an older version of the script.)
-- **Simple temperature check.** Log the temperature when the supervisor's keepalive runs, or by
-  hand:
+- **Built-in guardrails.** Both the Jarvis app and the Python gateway apply these targets to
+  on-device inference automatically (same thresholds, with hysteresis so they don't flap):
+
+  | Condition | Jarvis app (`PowerGuard`) | Python gateway (`EdgeGuard`) |
+  | --- | --- | --- |
+  | Battery ≥ 40 °C, or Android thermal status `moderate` | **throttle**: at most one local generation per 20 s | reported only |
+  | Battery ≥ 45 °C (until it cools to 42 °C), or thermal status `severe` or worse | **block**: no local inference or model load; the gateway path keeps working | **block**: skips the reflexive model and answers with the rule-based reply |
+  | Battery ≤ 15 % and not charging (until 20 % or charging) | **block** | **block** |
+
+  A blocked Jarvis request gets HTTP 503 with `Retry-After`; the gateway honours that header
+  before it calls Jarvis again. Unknown readings never block. The gateway's thresholds can be
+  changed with `EDGE_THROTTLE_TEMP_C`, `EDGE_BLOCK_TEMP_C`, `EDGE_RESUME_TEMP_C`,
+  `EDGE_LOW_BATTERY_PCT` and `EDGE_RESUME_BATTERY_PCT`.
+- **Simple temperature check.** Both `/health` endpoints (section 6) show the current reading and
+  guard level. By hand:
 
   ```bash
   termux-battery-status | grep -E '"(temperature|status|percentage)"'
@@ -237,6 +255,7 @@ curl -s http://127.0.0.1:9090/health; echo          # Jarvis: {"ok":true,"ready"
 #    ...and its "gateway" block shows the URL the app uses and whether it's reachable:
 #    expect "url": "http://127.0.0.1:18789" (this stack) and "available": true
 curl -s http://127.0.0.1:18790/health; echo         # Python gateway, if you run it
+#    (with a gateway token set, add: -H "Authorization: Bearer $(cat ~/.config/pixel-gateway/token)")
 
 # 4. Keepalive is reporting healthy
 tail -n 5 ~/jarvis-keepalive.log                    # expect: healthy gateway=200 chat=200
@@ -277,6 +296,34 @@ adb shell "ss -ltn 2>/dev/null || netstat -ltn"
 | Jarvis replies "HTTP 401: gateway rejected the credentials (token)" | Gateway has auth on; the app has no or a wrong token | Paste `cat ~/.config/pixel-gateway/token` (or the gateway's own token) into GATEWAY TOKEN |
 | Jarvis `/health` doesn't answer after boot | No saved `model_path`, so `BootReceiver` skips the start | Open the app once and start the service |
 | `temperature` above 45 °C, slow replies | Thermal throttling | Section 3: airflow, less local inference |
+| Jarvis `/health` shows `"guard": {"level": "block"}` / replies "Local inference paused" | Phone too hot, or battery low and unplugged | Cool it down or plug it in; it resumes on its own (section 3) |
+| Gateway `/health` shows `"dependencies": {"inbound_sync": {"state": "open"}}` | The sync target (usually over Tailscale) is unreachable | Check `tailscale status`; `/inbound/sync` answers 503 + `Retry-After` until the back-off ends |
+| Keepalive log shows "backing off" | Restarts keep failing | Same as the restart-every-5-minutes row; delete `~/.jarvis-keepalive.state` to retry at once |
+
+### `/health` fields
+
+Jarvis app (`:9090/health`, loopback only, no auth):
+
+| Field | Meaning |
+| --- | --- |
+| `ok`, `ready`, `error` | Service up; local model loaded; last model load error |
+| `local_available` | Model loaded **and** not paused by the guard |
+| `degraded` | Neither the local model nor the gateway can answer right now |
+| `active_backend` | `gateway`, `local` or `none` for the next chat message |
+| `gateway` | URL, availability, latency, consecutive failures, last error |
+| `device` | `battery_pct`, `charging`, `battery_temp_c`, `thermal_status` / `thermal` |
+| `guard` | `level` (`ok` / `throttle` / `block`), `local_inference_allowed`, `reasons`, `limits` |
+| `network` | Default network: `online`, `validated`, `transports` (`wifi`, `cellular`, `vpn` for Tailscale, …), `metered`, `changes` |
+| `telegram` | `running`, `consecutive_failures`, `last_error`, `next_retry_at_ms`, `network_wakeups` |
+
+The Telegram poller backs off 2 s → 60 s on errors (45 s on a 409 conflict) and retries at once
+when Wi-Fi, cellular or Tailscale comes back or the default network changes.
+
+Python gateway (`:18790/health`): `status` and `auth` for everyone; with the token (or with auth
+off) also battery, storage, `degraded`, `guard` and `dependencies` — one circuit breaker per
+outbound dependency (`reflexive` = Jarvis on 9090, `inbound_sync` = `INBOUND_SYNC_URL`), each
+with `state` (`closed` / `open` / `half_open`), `consecutive_failures`, `retry_in_s` and
+`last_error`.
 
 ## 7. Monthly maintenance
 

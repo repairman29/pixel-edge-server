@@ -34,6 +34,9 @@ to build and test it. Setup for Termux, SSH and models is in [README.md](README.
 | `BackendRouter` | `BackendRouter.kt` | Picks gateway vs. local model for each chat message |
 | `LlmEngine` | `LlmEngine.kt` | On-device MediaPipe model (GPU first, CPU fallback). Loaded on demand |
 | `TelegramBot` + `TelegramAccess` | `TelegramBot.kt`, `TelegramAccess.kt` | In-app Telegram bot and its allowlist |
+| `ReconnectLoop` | `ReconnectLoop.kt` | Telegram long-poll retry loop: backoff, 409 handling, wake on network change |
+| `NetworkWatcher` + `NetworkSnapshot` | `NetworkWatcher.kt`, `NetworkSnapshot.kt` | Follows the default network (Wi-Fi, cellular, VPN/Tailscale) |
+| `PowerGuard` + `DeviceSensors` | `PowerGuard.kt`, `DeviceSensors.kt` | Thermal / battery guardrails for on-device inference |
 | `HttpApiServer` + `HealthReport` | `HttpApiServer.kt`, `HealthReport.kt` | Local OpenAI-compatible API and health endpoint on `127.0.0.1:9090` |
 | `ToolExecutor` | `ToolExecutor.kt` | Runs the tools the gateway asks for (shell, files, …) |
 
@@ -84,9 +87,26 @@ or missing (GATEWAY TOKEN in the app; the reply says where to get it).
 | no | yes | no | gateway (local not loaded yet) |
 | any | no | no | nobody: "offline" message |
 
-**Telegram.** On HTTP 409 (another client is polling the same bot token, usually the
-gateway or `pixel-agent`), polling backs off for 45 s instead of retrying every 5 s.
-Use a given bot token in only one place.
+**Telegram.** `ReconnectLoop` retries failed polls with capped exponential backoff and
+jitter (2 s, 4 s, … up to 60 s; it used to retry every 5 s forever). On HTTP 409 (another
+client is polling the same bot token, usually the gateway or `pixel-agent`), it waits 45 s.
+Use a given bot token in only one place. `NetworkWatcher` follows the default network; when
+it comes back online or switches transport (Wi-Fi ↔ cellular, Tailscale up/down), the bot
+cancels its stale long poll and retries at once instead of finishing a long backoff.
+
+**Thermal / battery guard** (`PowerGuard`, re-read every minute and before each local
+generation):
+
+| Condition | Level | Effect on local inference |
+|---|---|---|
+| battery ≥ 40 °C, or `PowerManager` thermal status `moderate` | throttle | at most one generation per 20 s |
+| battery ≥ 45 °C (held until 42 °C), or thermal status `severe`+ | block | none; no model load either |
+| battery ≤ 15 % and not charging (held until 20 % or charging) | block | none |
+
+Unknown readings never block. While blocked, `BackendRouter` treats the local model as
+unavailable, so chat goes to the gateway if it's up. `/infer`, `/v1/chat/completions` and
+`/load-model` answer `503` with `Retry-After`; `!use local` explains why it refused. Level
+changes are announced in the app log and notification.
 
 The local model is not loaded automatically (it has crashed the app on some builds).
 Load it with `!use local` in Telegram or `POST /load-model`.
@@ -114,9 +134,22 @@ Load it with `!use local` in Telegram or `POST /load-model`.
     "last_latency_ms": 12,
     "last_error": null
   },
-  "telegram": { "running": false, "last_error": null, "allowlist_configured": true }
+  "local_available": false,   // model loaded AND not paused by the guard
+  "device": { "battery_pct": 81, "charging": true, "battery_temp_c": 33.4,
+              "thermal_status": 0, "thermal": "none" },
+  "guard": { "level": "ok", "local_inference_allowed": true, "reasons": [],
+             "limits": { "throttle_temp_c": 40.0, "block_temp_c": 45.0, "resume_temp_c": 42.0,
+                         "low_battery_pct": 15, "throttle_cooldown_ms": 20000 } },
+  "network": { "connected": true, "validated": true, "online": true,
+               "transports": ["wifi", "vpn"], "vpn": true, "metered": false, "changes": 3 },
+  "telegram": { "running": false, "consecutive_failures": 0, "last_error": null,
+                "last_ok_at_ms": null, "next_retry_at_ms": null, "network_wakeups": 0,
+                "allowlist_configured": true }
 }
 ```
+
+`degraded` is true when no backend can answer: the gateway is down and the local model is
+not loaded or is paused by the guard.
 
 Alert on `degraded`. No secrets appear in this payload. In Telegram, `/status` and
 `/gateway` show the same information.

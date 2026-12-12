@@ -10,7 +10,16 @@ import org.json.JSONObject
  * thing a supervisor script actually wants to alert on.
  */
 object HealthReport {
-    fun build(localReady: Boolean, localError: String?, diagnostics: JSONObject?): JSONObject {
+    /**
+     * @param localBlocked the thermal/battery guard currently forbids local inference, so a
+     *        loaded model can't answer either (see PowerGuard).
+     */
+    fun build(
+        localReady: Boolean,
+        localError: String?,
+        diagnostics: JSONObject?,
+        localBlocked: Boolean = false
+    ): JSONObject {
         val body = JSONObject()
         body.put("ok", true)
         body.put("ready", localReady)
@@ -23,7 +32,8 @@ object HealthReport {
             }
         }
         val gatewayUp = diagnostics?.optJSONObject("gateway")?.optBoolean("available", false) ?: false
-        body.put("degraded", !localReady && !gatewayUp)
+        body.put("local_available", localReady && !localBlocked)
+        body.put("degraded", !(localReady && !localBlocked) && !gatewayUp)
         return body
     }
 }

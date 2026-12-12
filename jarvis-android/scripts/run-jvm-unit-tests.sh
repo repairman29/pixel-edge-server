@@ -17,7 +17,7 @@ TEST="$APP/test/java/com/d6/jarvis"
 
 # Sources under unit test. Add a file here when a new test needs it; it must not import
 # android.* (other than android.util.Log), androidx.* or MediaPipe.
-SOURCES=(BackendRouter Backoff GatewayClient GatewayConfig GatewayHealthMonitor GatewayProtocol HealthReport TelegramAccess)
+SOURCES=(BackendRouter Backoff GatewayClient GatewayConfig GatewayHealthMonitor GatewayProtocol HealthReport NetworkSnapshot PowerGuard ReconnectLoop TelegramAccess)
 
 M=https://repo1.maven.org/maven2
 JARS=(

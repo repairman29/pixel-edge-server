@@ -28,6 +28,8 @@ jobs:
       - name: Telegram agent tests (agent.py)
         working-directory: pixel-edge-server/pixel-agent
         run: python -m pytest -q tests/
+      - name: Repo tests (edge security check, keepalive backoff)
+        run: python -m pytest -q tests/
       - name: Dependency audit (agent requirements)
         run: pip-audit -r pixel-edge-server/pixel-agent/requirements.txt
 

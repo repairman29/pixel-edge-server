@@ -35,6 +35,7 @@ class JarvisService : Service() {
         private const val NOTIF_CHANNEL_ID = "jarvis_channel"
         private const val NOTIF_ID = 1001
         private const val HTTP_PORT = 9090
+        private const val POWER_CHECK_INTERVAL_MS = 60_000L
         private val TELEGRAM_ACCESS = TelegramAccess.parse(BuildConfig.TELEGRAM_ALLOWED_USERS)
 
         const val EXTRA_TOKEN = "telegram_token"
@@ -89,6 +90,12 @@ class JarvisService : Service() {
     private var availableTools: List<Map<String, Any>> = emptyList()
 
     private var gatewayMonitorJob: Job? = null
+
+    // Thermal/battery guardrails for on-device inference, and default-network tracking
+    private lateinit var deviceSensors: DeviceSensors
+    private val powerGuard = PowerGuard()
+    private var powerMonitorJob: Job? = null
+    private var networkWatcher: NetworkWatcher? = null
     private val startedAtMs = System.currentTimeMillis()
 
     // ------------------------------------------------------------------
@@ -104,6 +111,7 @@ class JarvisService : Service() {
         gatewayClient = buildGatewayClient()
         availableTools = gatewayClient.getTools()
         llmEngine = LlmEngine(applicationContext)
+        deviceSensors = DeviceSensors(applicationContext)
         termuxBridge = TermuxBridge(applicationContext)
         termuxIntegration = TermuxIntegration(applicationContext)
         
@@ -177,6 +185,8 @@ class JarvisService : Service() {
             updateNotification("⚠️ Waiting for OpenClaw gateway…")
         }
         startGatewayMonitor(gatewayAvailable)
+        startPowerMonitor()
+        startNetworkWatcher()
 
         // 2. Load local LLM as fallback (disabled to prevent crashes; use "!use local" in Telegram to load on demand)
         // if (!useGateway) {
@@ -193,19 +203,25 @@ class JarvisService : Service() {
 
         // 3. Start HTTP server (with /load-model so you can trigger model load without Telegram)
         try {
-            httpServer = HttpApiServer(HTTP_PORT, llmEngine, diagnostics = ::diagnostics) {
-                serviceScope.launch {
-                    broadcast("Loading local LLM (via /load-model)…")
-                    try {
-                        llmEngine.initialize(LlmEngine.DEFAULT_MODEL_PATH, LlmEngine.Companion.BackendPreference.AUTO)
-                        broadcast("${llmEngine.getStatus()} ✓")
-                    } catch (e: Exception) {
-                        val msg = "Model load failed: ${e.message}"
-                        broadcast(msg)
-                        Log.e(TAG, msg, e)
+            httpServer = HttpApiServer(
+                HTTP_PORT, llmEngine,
+                diagnostics = ::diagnostics,
+                admitLocal = { powerGuard.admit(deviceSensors.read(), System.currentTimeMillis()) },
+                localBlocked = { !powerDecision().allowsLocalInference },
+                onLoadModel = {
+                    serviceScope.launch {
+                        broadcast("Loading local LLM (via /load-model)…")
+                        try {
+                            llmEngine.initialize(LlmEngine.DEFAULT_MODEL_PATH, LlmEngine.Companion.BackendPreference.AUTO)
+                            broadcast("${llmEngine.getStatus()} ✓")
+                        } catch (e: Exception) {
+                            val msg = "Model load failed: ${e.message}"
+                            broadcast(msg)
+                            Log.e(TAG, msg, e)
+                        }
                     }
                 }
-            }.also { it.start() }
+            ).also { it.start() }
             broadcast("HTTP API on :$HTTP_PORT ✓")
             Log.d(TAG, "HTTP server started on port $HTTP_PORT")
         } catch (e: Exception) {
@@ -285,18 +301,70 @@ class JarvisService : Service() {
         }
     }
 
+    // ------------------------------------------------------------------
+    // Thermal / battery guard and network tracking
+    // ------------------------------------------------------------------
+
+    private fun powerDecision(): PowerGuard.Decision = powerGuard.evaluate(deviceSensors.read())
+
+    /** Local model loaded and not paused by the guard. */
+    private fun localUsable(): Boolean = llmEngine.isReady && powerDecision().allowsLocalInference
+
+    /** Re-reads the sensors every minute and announces guard level changes. */
+    private fun startPowerMonitor() {
+        powerMonitorJob?.cancel()
+        powerMonitorJob = serviceScope.launch {
+            var last: PowerGuard.Level? = null
+            while (isActive) {
+                val d = try { powerDecision() } catch (e: Exception) { null }
+                if (d != null && d.level != last) {
+                    if (last != null || d.level != PowerGuard.Level.OK) {
+                        val why = d.reasons.joinToString("; ")
+                        Log.i(TAG, "power_guard=${d.level.name.lowercase()} reasons=$why")
+                        when (d.level) {
+                            PowerGuard.Level.BLOCK -> {
+                                broadcast("🔥 Local inference paused: $why")
+                                updateNotification("⚠️ Local inference paused (thermal/battery)")
+                            }
+                            PowerGuard.Level.THROTTLE -> broadcast("🌡️ Local inference throttled: $why")
+                            PowerGuard.Level.OK -> broadcast("✓ Thermal/battery back to normal")
+                        }
+                    }
+                    last = d.level
+                }
+                delay(POWER_CHECK_INTERVAL_MS)
+            }
+        }
+    }
+
+    /** Wakes the Telegram long poll as soon as Wi-Fi / cellular / Tailscale comes back or switches. */
+    private fun startNetworkWatcher() {
+        networkWatcher?.stop()
+        networkWatcher = try {
+            NetworkWatcher(applicationContext) { prev, cur ->
+                Log.i(TAG, "network ${prev?.transports()} -> ${cur.transports()} online=${cur.online}")
+                if (NetworkSnapshot.shouldReconnect(prev, cur)) telegramBot?.onNetworkChanged()
+            }.also { it.start() }
+        } catch (e: Exception) {
+            Log.w(TAG, "network watcher unavailable: ${e.message}")
+            null
+        }
+    }
+
     /** Structured health snapshot for GET /health and /status. Contains no secrets. */
     private fun diagnostics(): org.json.JSONObject = org.json.JSONObject().apply {
+        val decision = powerDecision()
         put("uptime_ms", System.currentTimeMillis() - startedAtMs)
         put("prefer_gateway", preferGateway)
         put(
             "active_backend",
-            BackendRouter.choose(preferGateway, gatewayClient.isAvailable, llmEngine.isReady).name.lowercase()
+            BackendRouter.choose(preferGateway, gatewayClient.isAvailable, localUsable()).name.lowercase()
         )
         put("gateway", gatewayClient.diagnostics())
-        put("telegram", org.json.JSONObject().apply {
-            put("running", telegramBot?.isRunning == true)
-            put("last_error", telegramBot?.lastError ?: org.json.JSONObject.NULL)
+        put("device", deviceSensors.read().toJson())
+        put("guard", powerGuard.toJson(decision))
+        networkWatcher?.let { put("network", it.diagnostics()) }
+        put("telegram", (telegramBot?.diagnostics() ?: org.json.JSONObject().put("running", false)).apply {
             put("allowlist_configured", TELEGRAM_ACCESS.isConfigured)
         })
     }
@@ -364,6 +432,11 @@ class JarvisService : Service() {
             }
             text.equals("!use local", ignoreCase = true) -> {
                 preferGateway = false
+                val decision = powerDecision()
+                if (!decision.allowsLocalInference) {
+                    return "Local LLM paused by the thermal/battery guard: ${decision.reasons.joinToString("; ")}. " +
+                        "It will be allowed again once the phone cools down / charges."
+                }
                 if (!llmEngine.isReady) {
                     serviceScope.launch {
                         broadcast("Loading local LLM...")
@@ -429,7 +502,7 @@ class JarvisService : Service() {
      * Untrusted senders get no tools: the gateway's tool loop can run shell commands.
      */
     private suspend fun chat(text: String, allowTools: Boolean): String {
-        when (BackendRouter.choose(preferGateway, gatewayClient.isAvailable, llmEngine.isReady)) {
+        when (BackendRouter.choose(preferGateway, gatewayClient.isAvailable, localUsable())) {
             BackendRouter.Backend.GATEWAY -> {
                 val messages = listOf(
                     mapOf("role" to "system", "content" to buildSystemPrompt(allowTools)),
@@ -443,8 +516,16 @@ class JarvisService : Service() {
                 }
             }
             BackendRouter.Backend.LOCAL -> Unit
-            BackendRouter.Backend.NONE -> return BackendRouter.unavailableMessage(preferGateway)
+            BackendRouter.Backend.NONE -> {
+                if (llmEngine.isReady) powerGuard.lastDecision.takeIf { !it.allowsLocalInference }?.let {
+                    return "⚠️ Gateway unavailable and local inference is paused (${it.reasons.joinToString("; ")})."
+                }
+                return BackendRouter.unavailableMessage(preferGateway)
+            }
         }
+
+        val admission = powerGuard.admit(deviceSensors.read(), System.currentTimeMillis())
+        if (!admission.allowed) return "⚠️ ${admission.reason}"
 
         val prompt = llmEngine.buildChatPrompt(
             listOf("system" to buildSystemPrompt(allowTools = false), "user" to text)
@@ -478,7 +559,9 @@ class JarvisService : Service() {
         
         sb.append("🧠 Local LLM: ${if (llmEngine.isReady) llmEngine.getStatus() else "Not loaded"}\n")
         sb.append("   Preferred: ${if (preferGateway) "Gateway (OpenClaw)" else "Local NPU"}\n")
-        sb.append("   Active: ${BackendRouter.choose(preferGateway, gatewayClient.isAvailable, llmEngine.isReady).name.lowercase()}\n")
+        sb.append("   Active: ${BackendRouter.choose(preferGateway, gatewayClient.isAvailable, localUsable()).name.lowercase()}\n")
+        val guard = powerGuard.lastDecision
+        sb.append("🌡️ Power guard: ${guard.level.name.lowercase()}${if (guard.reasons.isEmpty()) "" else " (" + guard.reasons.joinToString("; ") + ")"}\n")
         sb.append("🌐 HTTP: ${if (httpServer != null) "127.0.0.1:$HTTP_PORT ✓" else "Not running"}\n")
         sb.append("📨 Telegram: ${if (telegramBot?.isRunning == true) "Connected ✓" else "Not connected"}\n")
         if (!TELEGRAM_ACCESS.isConfigured) sb.append("   ⚠️ No allowlist: device commands disabled\n")
@@ -500,6 +583,8 @@ class JarvisService : Service() {
     private fun shutdown() {
         Log.d(TAG, "Shutting down")
         gatewayMonitorJob?.cancel()
+        powerMonitorJob?.cancel()
+        networkWatcher?.stop()
         telegramBot?.stop()
         httpServer?.stop()
         llmEngine.shutdown()

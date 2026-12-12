@@ -36,4 +36,16 @@ class HealthReportTest {
         assertFalse(body.getBoolean("ready"))
         assertEquals("err", body.getString("error"))
     }
+
+    @Test
+    fun `guard block makes local unavailable and degrades without a gateway`() {
+        val blocked = HealthReport.build(true, null, diag(false), localBlocked = true)
+        assertTrue(blocked.getBoolean("ready"))
+        assertFalse(blocked.getBoolean("local_available"))
+        assertTrue(blocked.getBoolean("degraded"))
+
+        val withGateway = HealthReport.build(true, null, diag(true), localBlocked = true)
+        assertFalse(withGateway.getBoolean("degraded"))
+        assertTrue(HealthReport.build(true, null, diag(false)).getBoolean("local_available"))
+    }
 }
