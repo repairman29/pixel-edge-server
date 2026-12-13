@@ -53,6 +53,12 @@ Security contract (phone-side version of the Froogle local-daemon contract)
   10. Every connection has a socket timeout (GATEWAY_TIMEOUT seconds, default 30). Without it a
       client that opened a connection and never finished its request held a handler thread
       forever; enough of them exhaust threads/memory on the phone.
+  11. At most GATEWAY_MAX_CONNECTIONS (default 32) connections are served at once; one over
+      the cap is closed on accept instead of getting a thread. A client that hangs up while
+      the gateway waits on Jarvis is noticed within ~0.1 s: the call to Jarvis is aborted (so
+      Jarvis stops generating for nobody), the handler thread is freed, and the reflexive
+      breaker is left as it was (a hang-up is not a Jarvis failure). A reply to a client that
+      is already gone logs one line, not a traceback.
 
 Reliability
   - Circuit breakers with exponential backoff guard the two outbound dependencies: the reflexive
@@ -71,14 +77,16 @@ Env: PORT, BIND_HOST, REFLEXIVE_URL, GATEWAY_TOKEN, GATEWAY_TOKEN_FILE, GATEWAY_
      GATEWAY_ALLOWED_ORIGINS, GATEWAY_MAX_BODY, GATEWAY_TIMEOUT, INBOUND_SYNC_URL, CAMERA_DIRS,
      SMS_MAX_LEN, SMS_RATE_PER_MIN, GATEWAY_WAKELOCK (default 1), EDGE_THROTTLE_TEMP_C,
      EDGE_BLOCK_TEMP_C, EDGE_RESUME_TEMP_C, EDGE_LOW_BATTERY_PCT, EDGE_RESUME_BATTERY_PCT,
-     REFLEXIVE_TIMEOUT (seconds, default 15).
+     REFLEXIVE_TIMEOUT (seconds, default 15), GATEWAY_MAX_CONNECTIONS (default 32).
 """
 
 import hmac
+import http.client
 import http.server
 import json
 import os
 import re
+import select
 import shutil
 import socket
 import subprocess
@@ -124,6 +132,17 @@ def _positive_float_env(name, default):
 # How long /chat waits for the reflexive model. Jarvis itself gives up after 120 s (504) and
 # answers 503 + Retry-After when busy or too hot; past this the gateway uses the rule-based reply.
 REFLEXIVE_TIMEOUT = _positive_float_env("REFLEXIVE_TIMEOUT", 15)
+
+
+def _max_connections_env():
+    try:
+        n = int(os.environ.get("GATEWAY_MAX_CONNECTIONS", "32"))
+    except ValueError:
+        return 32
+    return n if n > 0 else 32  # 0 or a typo keeps the cap rather than lifting it
+
+
+MAX_CONNECTIONS = _max_connections_env()
 START_TIME = time.time()
 
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
@@ -506,11 +525,120 @@ def guard_decision():
     return EDGE_GUARD.evaluate(cached_battery())
 
 
+class ClientWatch:
+    """Notices a client hanging up while its handler thread waits on Jarvis, and aborts that
+    call so neither the thread nor Jarvis keeps working for nobody.
+
+    Before this, a client that gave up (its own timeout, Ctrl-C, Wi-Fi gone) kept the handler
+    thread blocked for up to REFLEXIVE_TIMEOUT and Jarvis generating a reply nobody would read,
+    holding its one model slot. With the watch, a helper thread polls the client socket every
+    POLL_S; on end-of-stream or a reset it shuts the upstream socket down, which wakes the
+    blocked read in the handler thread at once.
+
+    Used as `with ClientWatch(sock) as watch:` around the call; the HTTP connection to Jarvis is
+    registered by _TrackedHTTPConnection, found through the current thread. A client that only
+    half-closes (shutdown(SHUT_WR)) after its request looks gone too; HTTP clients do not do that.
+    """
+
+    POLL_S = 0.1
+    ATTR = "pixel_gateway_client_watch"
+
+    def __init__(self, client_sock):
+        self._client = client_sock
+        self._upstream = []
+        self._lock = threading.Lock()
+        self._done = threading.Event()
+        self._thread = None
+        self.gone = False
+
+    @classmethod
+    def current(cls):
+        return getattr(threading.current_thread(), cls.ATTR, None)
+
+    def __enter__(self):
+        setattr(threading.current_thread(), self.ATTR, self)
+        self._thread = threading.Thread(target=self._watch, name="client-watch", daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._done.set()
+        setattr(threading.current_thread(), self.ATTR, None)
+        self._thread.join(timeout=1.0)
+        return False
+
+    def client_gone(self):
+        """True once the client has closed or reset its end. Never blocks, never consumes."""
+        try:
+            fd = self._client.fileno()
+            if fd < 0:
+                return True
+            if hasattr(select, "poll"):
+                p = select.poll()
+                p.register(fd, select.POLLIN)
+                if not p.poll(0):
+                    return False
+            elif not select.select([self._client], [], [], 0)[0]:
+                return False
+            return self._client.recv(1, socket.MSG_PEEK) == b""
+        except (BlockingIOError, InterruptedError, socket.timeout):
+            return False
+        except (OSError, ValueError):
+            return True
+
+    def track(self, upstream_sock):
+        with self._lock:
+            self._upstream.append(upstream_sock)
+            gone = self.gone
+        if gone:
+            _shut(upstream_sock)
+
+    def _watch(self):
+        while not self._done.wait(self.POLL_S):
+            if self.client_gone():
+                with self._lock:
+                    self.gone = True
+                    upstream = list(self._upstream)
+                for sock in upstream:
+                    _shut(sock)
+                return
+
+
+def _shut(sock):
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+
+
+class _TrackedHTTPConnection(http.client.HTTPConnection):
+    """An HTTPConnection that registers its socket with the thread's ClientWatch, if any."""
+
+    def connect(self):
+        super().connect()
+        watch = ClientWatch.current()
+        if watch is not None:
+            watch.track(self.sock)
+
+
+class _TrackedHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_TrackedHTTPConnection, req)
+
+
+def install_upstream_tracking():
+    """Route urllib's plain-HTTP calls through _TrackedHTTPConnection. Outside a ClientWatch it
+    behaves exactly like the stock handler. Done in make_server, so the call to Jarvis stays a
+    plain urllib.request.urlopen."""
+    urllib.request.install_opener(urllib.request.build_opener(_TrackedHTTPHandler))
+
+
 def query_reflexive_model(prompt):
     """Forward to the on-device reflexive model (REFLEXIVE_URL, port 9090).
 
     Returns None (caller uses the rule-based reply) when the guard blocks local inference,
-    when the breaker is open, or when the call fails.
+    when the breaker is open, or when the call fails. A call aborted because the client hung up
+    (ClientWatch) is not a Jarvis failure: the breaker is released, not tripped.
     """
     if not guard_decision()["local_inference_allowed"]:
         return None
@@ -534,7 +662,11 @@ def query_reflexive_model(prompt):
         # 503 + Retry-After is Jarvis saying "model not loaded" or "too hot": wait that long.
         REFLEXIVE_BREAKER.failure(f"HTTP {e.code}", retry_after_s=_retry_after_header(e))
     except Exception as e:
-        REFLEXIVE_BREAKER.failure(e)
+        watch = ClientWatch.current()
+        if watch is not None and watch.gone:
+            REFLEXIVE_BREAKER.release()  # we hung up on Jarvis, not the other way round
+        else:
+            REFLEXIVE_BREAKER.failure(e)
     return None
 
 
@@ -980,13 +1112,18 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
             if not isinstance(msg, str) or not msg.strip():
                 raise Invalid("missing message")
             msg = msg.strip()
-            reply = query_reflexive_model(msg) or edge_agent_reply(msg)
-            return self._send_json(200, {"reply": reply})
+            reply = self._reflexive_unless_gone(msg)
+            if reply is self.CLIENT_GONE:
+                return None
+            return self._send_json(200, {"reply": reply or edge_agent_reply(msg)})
 
         if path == "/v1/chat/completions":
             stream = stream_requested(body)  # checked first: a bad value never costs a model call
             last_prompt = prompt_from_messages(body.get("messages", []))
-            reply = query_reflexive_model(last_prompt) or edge_agent_reply(last_prompt)
+            reply = self._reflexive_unless_gone(last_prompt)
+            if reply is self.CLIENT_GONE:
+                return None
+            reply = reply or edge_agent_reply(last_prompt)
             model = body.get("model")
             if not isinstance(model, str) or not model or len(model) > 128:
                 model = "pixel-8/edge"
@@ -1071,13 +1208,79 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
 
         return self._send_json(404, {"error": "endpoint not found"})
 
+    CLIENT_GONE = object()
+
+    def _reflexive_unless_gone(self, prompt):
+        """query_reflexive_model under a ClientWatch. CLIENT_GONE when the client hung up while
+        Jarvis was working: nothing is sent and the connection closes."""
+        with ClientWatch(self.connection) as watch:
+            reply = query_reflexive_model(prompt)
+        if watch.gone:
+            self.close_connection = True
+            self.log_message('"%s" client hung up while Jarvis was working; call aborted',
+                             self.requestline)
+            return self.CLIENT_GONE
+        return reply
+
     def log_message(self, fmt, *args):
         sys.stderr.write(f"pixel-gateway: {self.address_string()} {fmt % args}\n")
         sys.stderr.flush()
 
 
+# A write to a client that already hung up raises one of these; it is not a server error.
+CLIENT_GONE_ERRORS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError)
+
+
 class GatewayServer(http.server.ThreadingHTTPServer):
+    """ThreadingHTTPServer with a connection cap: at most max_connections handler threads.
+
+    The stock server starts a thread per accepted connection with no limit, so a flood of
+    connections (or many slow clients, each allowed GATEWAY_TIMEOUT per read) grew threads and
+    memory on the phone without bound. A connection over the cap is closed on accept.
+    """
+
     daemon_threads = True
+
+    def __init__(self, *args, max_connections=None, **kwargs):
+        self.max_connections = max_connections or MAX_CONNECTIONS
+        self.active_connections = 0
+        self.refused_connections = 0
+        self._count_lock = threading.Lock()
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        with self._count_lock:
+            full = self.active_connections >= self.max_connections
+            if full:
+                self.refused_connections += 1
+            else:
+                self.active_connections += 1
+        if full:
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._release()  # the thread never started
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._release()
+
+    def _release(self):
+        with self._count_lock:
+            self.active_connections -= 1
+
+    def handle_error(self, request, client_address):
+        exc = sys.exc_info()[1]
+        if isinstance(exc, CLIENT_GONE_ERRORS):
+            sys.stderr.write(f"pixel-gateway: {client_address[0]} hung up before the reply was "
+                             f"sent ({type(exc).__name__})\n")
+            return
+        super().handle_error(request, client_address)
 
 
 class GatewayServer6(GatewayServer):
@@ -1089,6 +1292,7 @@ def make_server(host=None, port=None):
     socket; the stock server is AF_INET only and crashed on BIND_HOST=::1."""
     host = (host or BIND_HOST).strip()
     port = PORT if port is None else port
+    install_upstream_tracking()
     if ":" in host:
         return GatewayServer6((host.strip("[]"), port), GatewayHandler)
     return GatewayServer((host, port), GatewayHandler)

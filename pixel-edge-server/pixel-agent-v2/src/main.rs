@@ -425,6 +425,80 @@ async fn call_hf_fallback(user_message: &str) -> Result<String, String> {
 
 const DEFAULT_PORT: u16 = 18789;
 const DEFAULT_MAX_BODY: usize = 1024 * 1024;
+const DEFAULT_MAX_CONNECTIONS: usize = 32;
+const DEFAULT_CLIENT_TIMEOUT_SECS: u64 = 30;
+
+/// How the listener treats clients (not upstreams): see [`serve_with_limits`].
+#[derive(Debug, Clone, Copy)]
+struct ConnLimits {
+    /// Connections served at once; more are closed on accept (GATEWAY_MAX_CONNECTIONS).
+    max_connections: usize,
+    /// Time a client gets to send a request's headers, and its body (GATEWAY_TIMEOUT, the same
+    /// variable and default as server.py's per-connection socket timeout).
+    client_timeout: std::time::Duration,
+}
+
+impl ConnLimits {
+    fn from_env() -> Self {
+        ConnLimits {
+            max_connections: std::env::var("GATEWAY_MAX_CONNECTIONS")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|&n| n > 0)
+                .unwrap_or(DEFAULT_MAX_CONNECTIONS),
+            client_timeout: std::time::Duration::from_secs(env_secs(
+                "GATEWAY_TIMEOUT",
+                DEFAULT_CLIENT_TIMEOUT_SECS,
+            )),
+        }
+    }
+}
+
+/// Serves `router` on `listener` with limits `axum::serve` does not have.
+///
+/// `axum::serve` sets no timer, so hyper's header-read timeout never ran: a client that
+/// connected and stalled (or vanished without a FIN: phone asleep, Wi-Fi or Tailscale dropped)
+/// held its task and file descriptor forever, and nothing capped how many there were. Here:
+///
+/// - at most `max_connections` connections at once; one over the cap is closed on accept;
+/// - a request's headers must arrive within `client_timeout`, also when a kept-alive connection
+///   is waiting for its next request (the body has the same deadline, see
+///   [`declared_length_cap`]);
+/// - a client hanging up mid-request drops the handler future, which drops the call to Jarvis
+///   or Hugging Face (reqwest closes that connection), so the upstream stops working for nobody.
+async fn serve_with_limits(
+    listener: tokio::net::TcpListener,
+    router: Router,
+    limits: ConnLimits,
+) -> std::io::Result<()> {
+    let permits = Arc::new(tokio::sync::Semaphore::new(limits.max_connections));
+    loop {
+        let (stream, _) = match listener.accept().await {
+            Ok(c) => c,
+            Err(e) => {
+                // EMFILE and friends: back off instead of spinning.
+                eprintln!("accept failed: {}", e);
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let Ok(permit) = permits.clone().try_acquire_owned() else {
+            drop(stream); // over the cap: close at once
+            continue;
+        };
+        let _ = stream.set_nodelay(true);
+        let service = hyper_util::service::TowerToHyperService::new(router.clone());
+        let timeout = limits.client_timeout;
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _ = hyper::server::conn::http1::Builder::new()
+                .timer(hyper_util::rt::TokioTimer::new())
+                .header_read_timeout(timeout)
+                .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                .await;
+        });
+    }
+}
 
 /// GATEWAY_MAX_BODY in bytes; a typo or 0 keeps the 1 MiB default rather than lifting the cap.
 fn max_body_bytes(env: Option<String>) -> usize {
@@ -648,26 +722,63 @@ async fn guard_mw(State(guard): State<Arc<Guard>>, req: Request, next: Next) -> 
 /// 413 at once when Content-Length already says the body is over the cap. DefaultBodyLimit
 /// alone only trips once that many bytes have arrived, so a client declaring 10 GB and sending
 /// nothing held the connection (and a task) open while the handler waited for the body.
-async fn declared_length_cap(State(max): State<usize>, req: Request, next: Next) -> Response {
+///
+/// Then the whole body (at most `max` bytes) must arrive within `body_timeout`, else 408. hyper
+/// has no body read timeout, so a client that sent its headers and then stalled or vanished
+/// mid-body held the request open forever.
+async fn declared_length_cap(
+    State((max, body_timeout)): State<(usize, std::time::Duration)>,
+    req: Request,
+    next: Next,
+) -> Response {
     let declared = req
         .headers()
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<u64>().ok());
     if declared.is_some_and(|n| n > max as u64) {
-        let mut res = (
+        return close_after(
             StatusCode::PAYLOAD_TOO_LARGE,
-            Json(serde_json::json!({ "status": "error", "error": "body too large (GATEWAY_MAX_BODY)" })),
-        )
-            .into_response();
-        // The unread body must not be parsed as a next request on this connection.
-        res.headers_mut().insert(
-            header::CONNECTION,
-            header::HeaderValue::from_static("close"),
+            "body too large (GATEWAY_MAX_BODY)",
         );
-        return res;
     }
-    next.run(req).await
+    let (parts, body) = req.into_parts();
+    let bytes = match tokio::time::timeout(body_timeout, axum::body::to_bytes(body, max)).await {
+        Ok(Ok(b)) => b,
+        // A chunked body over the cap (http_body_util's LengthLimitError), or a broken body.
+        Ok(Err(e)) if e.to_string().contains("length limit exceeded") => {
+            return close_after(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "body too large (GATEWAY_MAX_BODY)",
+            )
+        }
+        Ok(Err(_)) => {
+            return close_after(StatusCode::BAD_REQUEST, "could not read the request body")
+        }
+        Err(_) => {
+            return close_after(
+                StatusCode::REQUEST_TIMEOUT,
+                "request body not received in time (GATEWAY_TIMEOUT)",
+            )
+        }
+    };
+    next.run(Request::from_parts(parts, axum::body::Body::from(bytes)))
+        .await
+}
+
+/// An error response that also closes the connection: the unread rest of the body must not
+/// be parsed as a next request.
+fn close_after(status: StatusCode, error: &str) -> Response {
+    let mut res = (
+        status,
+        Json(serde_json::json!({ "status": "error", "error": error })),
+    )
+        .into_response();
+    res.headers_mut().insert(
+        header::CONNECTION,
+        header::HeaderValue::from_static("close"),
+    );
+    res
 }
 
 #[cfg(test)]
@@ -675,9 +786,24 @@ fn app(guard: Guard, upstream: Upstream) -> Router {
     app_with_limit(guard, upstream, DEFAULT_MAX_BODY)
 }
 
+#[cfg(test)]
+fn app_with_limit(guard: Guard, upstream: Upstream, max_body: usize) -> Router {
+    app_with_limits(
+        guard,
+        upstream,
+        max_body,
+        std::time::Duration::from_secs(DEFAULT_CLIENT_TIMEOUT_SECS),
+    )
+}
+
 /// The guard is the outermost layer, so Host/Origin and the token are checked before any body
 /// byte is read: an unauthenticated caller gets 401, never 400 or 413.
-fn app_with_limit(guard: Guard, upstream: Upstream, max_body: usize) -> Router {
+fn app_with_limits(
+    guard: Guard,
+    upstream: Upstream,
+    max_body: usize,
+    body_timeout: std::time::Duration,
+) -> Router {
     Router::new()
         .route("/", get(|| async { "pixel-agent-v2 ok" }))
         .route("/health", get(|| async { "ok" }))
@@ -686,7 +812,7 @@ fn app_with_limit(guard: Guard, upstream: Upstream, max_body: usize) -> Router {
         .layer(Extension(Arc::new(upstream)))
         .layer(DefaultBodyLimit::max(max_body))
         .layer(middleware::from_fn_with_state(
-            max_body,
+            (max_body, body_timeout),
             declared_length_cap,
         ))
         .layer(middleware::from_fn_with_state(Arc::new(guard), guard_mw))
@@ -745,8 +871,9 @@ async fn main() {
     };
     println!("Gateway listening on http://{}", addr);
 
-    let router = app_with_limit(guard, Upstream::from_env(), max_body);
-    if let Err(e) = axum::serve(listener, router).await {
+    let limits = ConnLimits::from_env();
+    let router = app_with_limits(guard, Upstream::from_env(), max_body, limits.client_timeout);
+    if let Err(e) = serve_with_limits(listener, router, limits).await {
         eprintln!("error: server stopped: {}", e);
         std::process::exit(1);
     }
@@ -1903,6 +2030,411 @@ mod hardening_tests {
         }
         for host in ["127.0.0.1", "::1"] {
             assert_eq!(bind_refusal(host.parse().unwrap(), false), None);
+        }
+    }
+}
+
+/// Clients that hang up while the gateway waits on Jarvis, and connections that go idle.
+#[cfg(test)]
+mod disconnect_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// An upstream that reads a request and never answers. `closed` counts connections the
+    /// gateway closed (read returned 0), with when it happened.
+    async fn silent_upstream() -> (
+        String,
+        Arc<AtomicUsize>,
+        Arc<std::sync::Mutex<Vec<Instant>>>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let opened = Arc::new(AtomicUsize::new(0));
+        let closed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (o, c) = (opened.clone(), closed.clone());
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = listener.accept().await.unwrap();
+                o.fetch_add(1, Ordering::SeqCst);
+                let c = c.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match s.read(&mut buf).await {
+                            Ok(0) | Err(_) => {
+                                c.lock().unwrap().push(Instant::now());
+                                return;
+                            }
+                            Ok(_) => {}
+                        }
+                    }
+                });
+            }
+        });
+        (format!("http://{}", addr), opened, closed)
+    }
+
+    async fn serve(upstream: Upstream) -> SocketAddr {
+        serve_limited(
+            upstream,
+            ConnLimits {
+                max_connections: DEFAULT_MAX_CONNECTIONS,
+                client_timeout: Duration::from_secs(DEFAULT_CLIENT_TIMEOUT_SECS),
+            },
+        )
+        .await
+    }
+
+    /// The gateway as `main` runs it: [`serve_with_limits`] with these limits.
+    async fn serve_limited(upstream: Upstream, limits: ConnLimits) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let guard = Guard::new(addr, vec![], vec![]);
+        let router = app_with_limits(guard, upstream, DEFAULT_MAX_BODY, limits.client_timeout);
+        tokio::spawn(async move { serve_with_limits(listener, router, limits).await.unwrap() });
+        addr
+    }
+
+    fn limits(max_connections: usize, client_timeout_ms: u64) -> ConnLimits {
+        ConnLimits {
+            max_connections,
+            client_timeout: Duration::from_millis(client_timeout_ms),
+        }
+    }
+
+    /// Reads until the server closes the connection. Returns what arrived, or None when the
+    /// connection was still open at the deadline.
+    async fn read_until_closed(c: &mut tokio::net::TcpStream, within: Duration) -> Option<String> {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            match tokio::time::timeout_at(deadline, c.read(&mut buf)).await {
+                Err(_) => return None,
+                Ok(Ok(0)) | Ok(Err(_)) => return Some(String::from_utf8_lossy(&out).into_owned()),
+                Ok(Ok(n)) => out.extend_from_slice(&buf[..n]),
+            }
+        }
+    }
+
+    /// GET /health on a kept-alive connection; the status line of the reply.
+    async fn health(c: &mut tokio::net::TcpStream, addr: SocketAddr) -> String {
+        let req = format!(
+            "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            addr.port()
+        );
+        c.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = [0u8; 1024];
+        let n = tokio::time::timeout(Duration::from_secs(3), c.read(&mut buf))
+            .await
+            .expect("no reply to /health")
+            .unwrap();
+        String::from_utf8_lossy(&buf[..n])
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn a_client_stalled_mid_headers_is_closed_after_the_timeout() {
+        let addr = serve_limited(Upstream::jarvis_only("http://127.0.0.1:9"), limits(8, 300)).await;
+        let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+        c.write_all(b"POST /chat HTTP/1.1\r\nHost: 127.0")
+            .await
+            .unwrap();
+        // Before the fix this connection (and its task) stayed open for good.
+        assert!(
+            read_until_closed(&mut c, Duration::from_secs(3))
+                .await
+                .is_some(),
+            "a stalled client held its connection open"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_idle_kept_alive_connection_is_closed_after_the_timeout() {
+        let addr = serve_limited(Upstream::jarvis_only("http://127.0.0.1:9"), limits(8, 300)).await;
+        let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+        assert!(health(&mut c, addr).await.contains("200"));
+        let opened = Instant::now();
+        assert!(
+            read_until_closed(&mut c, Duration::from_secs(3))
+                .await
+                .is_some(),
+            "an idle keep-alive connection was never closed"
+        );
+        assert!(
+            opened.elapsed() >= Duration::from_millis(250),
+            "closed before the timeout"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_client_stalled_mid_body_gets_408_and_is_closed() {
+        let (url, opened, _) = silent_upstream().await;
+        let addr = serve_limited(Upstream::jarvis_only(&url), limits(8, 300)).await;
+        let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "POST /chat HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: 40\r\n\r\n{{\"message\"",
+            addr.port()
+        );
+        c.write_all(req.as_bytes()).await.unwrap();
+        let reply = read_until_closed(&mut c, Duration::from_secs(3))
+            .await
+            .expect("a client stalled mid-body held its connection open");
+        assert!(reply.starts_with("HTTP/1.1 408"), "{}", reply);
+        assert!(reply.contains("GATEWAY_TIMEOUT"), "{}", reply);
+        assert_eq!(
+            opened.load(Ordering::SeqCst),
+            0,
+            "a partial body reached Jarvis"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_chunked_body_over_the_cap_is_still_413() {
+        let addr =
+            serve_limited(Upstream::jarvis_only("http://127.0.0.1:9"), limits(8, 2000)).await;
+        let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let head = format!(
+            "POST /chat HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nTransfer-Encoding: chunked\r\n\r\n",
+            addr.port()
+        );
+        c.write_all(head.as_bytes()).await.unwrap();
+        let chunk = vec![b'a'; 64 * 1024];
+        let mut sent = 0;
+        // Write until the server answers and closes (over 1 MiB); errors mean it hung up.
+        while sent <= DEFAULT_MAX_BODY + chunk.len() {
+            let frame = format!("{:x}\r\n", chunk.len());
+            if c.write_all(frame.as_bytes()).await.is_err()
+                || c.write_all(&chunk).await.is_err()
+                || c.write_all(b"\r\n").await.is_err()
+            {
+                break;
+            }
+            sent += chunk.len();
+        }
+        let reply = read_until_closed(&mut c, Duration::from_secs(3))
+            .await
+            .unwrap_or_default();
+        assert!(
+            reply.starts_with("HTTP/1.1 413"),
+            "{:?}",
+            reply.lines().next()
+        );
+    }
+
+    #[tokio::test]
+    async fn connections_over_the_cap_are_closed_and_the_cap_frees_up() {
+        let addr = serve_limited(
+            Upstream::jarvis_only("http://127.0.0.1:9"),
+            limits(2, 30_000),
+        )
+        .await;
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+            assert!(health(&mut c, addr).await.contains("200"));
+            held.push(c);
+        }
+        let mut extra = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let _ = extra
+            .write_all(
+                format!(
+                    "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+                    addr.port()
+                )
+                .as_bytes(),
+            )
+            .await;
+        let reply = read_until_closed(&mut extra, Duration::from_secs(2))
+            .await
+            .expect("a connection over the cap was left open");
+        assert!(reply.is_empty(), "over the cap but served: {}", reply);
+
+        held.clear(); // both clients hang up: their slots come back
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let req = format!(
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+                addr.port()
+            );
+            let _ = c.write_all(req.as_bytes()).await;
+            let mut buf = [0u8; 256];
+            let n = tokio::time::timeout(Duration::from_secs(1), c.read(&mut buf))
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or(0);
+            if String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "slots never came back after the clients hung up"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// 240 clients, 16 at a time, each doing one of: hang up mid-headers, stall mid-headers,
+    /// hang up mid-body, stall mid-body, hang up while Jarvis is working (plain and streaming),
+    /// or wait for the answer. Afterwards every upstream call is closed, every connection slot
+    /// is back, and the gateway still answers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn soak_random_hang_ups_never_leak_slots_or_upstream_calls() {
+        const MAX: usize = 8;
+        let (url, opened, closed) = silent_upstream().await;
+        let mut up = Upstream::jarvis_only(&url);
+        up.reflexive_timeout_secs = 1; // patient clients get their 502/504 after a second
+        let addr = serve_limited(up, limits(MAX, 400)).await;
+
+        let mut seed: u64 = 20261213;
+        let mut plan = Vec::new();
+        for _ in 0..240 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            plan.push(((seed >> 33) % 7, (seed >> 20) % 150));
+        }
+        let plan = Arc::new(std::sync::Mutex::new(plan));
+        let answered = Arc::new(AtomicUsize::new(0));
+        let mut workers = Vec::new();
+        for _ in 0..16 {
+            let (plan, answered) = (plan.clone(), answered.clone());
+            workers.push(tokio::spawn(async move {
+                loop {
+                    let Some((kind, wait_ms)) = plan.lock().unwrap().pop() else {
+                        return;
+                    };
+                    let Ok(mut c) = tokio::net::TcpStream::connect(addr).await else {
+                        continue;
+                    };
+                    let chat = chat_request(addr, "/chat", r#"{"message":"hi"}"#);
+                    let stream = chat_request(
+                        addr,
+                        "/v1/chat/completions",
+                        r#"{"stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+                    );
+                    let wait = Duration::from_millis(wait_ms);
+                    match kind {
+                        0 | 1 => {
+                            let _ = c.write_all(&chat[..20]).await; // mid-headers
+                            if kind == 1 {
+                                let _ = read_until_closed(&mut c, Duration::from_secs(3)).await;
+                            }
+                        }
+                        2 | 3 => {
+                            let _ = c.write_all(&chat[..chat.len() - 4]).await; // mid-body
+                            if kind == 3 {
+                                let _ = read_until_closed(&mut c, Duration::from_secs(3)).await;
+                            }
+                        }
+                        4 | 5 => {
+                            let _ = c.write_all(if kind == 4 { &chat } else { &stream }).await;
+                        }
+                        _ => {
+                            let _ = c.write_all(&chat).await;
+                            let mut buf = [0u8; 64];
+                            if let Ok(Ok(n)) =
+                                tokio::time::timeout(Duration::from_secs(5), c.read(&mut buf)).await
+                            {
+                                if n > 0 {
+                                    answered.fetch_add(1, Ordering::SeqCst);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    tokio::time::sleep(wait).await;
+                    drop(c);
+                }
+            }));
+        }
+        for w in workers {
+            w.await.unwrap();
+        }
+        assert!(
+            answered.load(Ordering::SeqCst) > 0,
+            "no patient client was ever answered"
+        );
+
+        // Every call to Jarvis was closed: by a hang-up, or by the 1 s upstream timeout.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while closed.lock().unwrap().len() < opened.load(Ordering::SeqCst)
+            && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            closed.lock().unwrap().len(),
+            opened.load(Ordering::SeqCst),
+            "upstream calls leaked"
+        );
+        assert!(opened.load(Ordering::SeqCst) > 0);
+
+        // All MAX slots are free again: MAX clients at once are all served.
+        tokio::time::sleep(Duration::from_millis(600)).await; // stalled ones time out
+        let mut held = Vec::new();
+        for i in 0..MAX {
+            let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let status = health(&mut c, addr).await;
+            assert!(
+                status.contains("200"),
+                "client {} of {} refused: {:?}",
+                i + 1,
+                MAX,
+                status
+            );
+            held.push(c);
+        }
+    }
+
+    fn chat_request(addr: SocketAddr, path: &str, body: &str) -> Vec<u8> {
+        format!(
+            "POST {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            path, addr.port(), body.len(), body
+        )
+        .into_bytes()
+    }
+
+    #[tokio::test]
+    async fn hanging_up_cancels_the_upstream_call() {
+        let (url, opened, closed) = silent_upstream().await;
+        let mut up = Upstream::jarvis_only(&url);
+        up.reflexive_timeout_secs = 30;
+        let addr = serve(up).await;
+        for (path, body) in [
+            ("/chat", r#"{"message":"hi"}"#),
+            (
+                "/v1/chat/completions",
+                r#"{"stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+            ),
+        ] {
+            let before = closed.lock().unwrap().len();
+            let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+            c.write_all(&chat_request(addr, path, body)).await.unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while opened.load(Ordering::SeqCst) <= before && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            drop(c); // the client hangs up while the gateway waits on Jarvis
+            let hung_up = Instant::now();
+            let deadline = hung_up + Duration::from_secs(3);
+            while closed.lock().unwrap().len() <= before && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let when = closed.lock().unwrap().get(before).copied();
+            assert!(
+                when.is_some_and(|t| t.duration_since(hung_up) < Duration::from_secs(2)),
+                "{}: the upstream call outlived the client (would wait {} s)",
+                path,
+                30
+            );
         }
     }
 }

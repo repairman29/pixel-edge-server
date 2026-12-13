@@ -230,31 +230,6 @@ class HttpApiHardeningTest {
 
     // --- concurrency and cancellation -----------------------------------------------------------
 
-    /** A LocalModel backed by a real ModelSlot, like LlmEngine, with a slow fake generation. */
-    private class SlotModel(queueMs: Long, genMs: Long, val workMs: Long) : LocalModel {
-        val slot = ModelSlot<String>(closeModel = {}, queueTimeoutMs = queueMs, generationTimeoutMs = genMs)
-        val running = AtomicInteger()
-        val maxRunning = AtomicInteger()
-        val completed = AtomicInteger()
-        override val isReady get() = slot.isLoaded
-        override val isLoading get() = slot.isLoading
-        override val loadError: String? = null
-        override suspend fun generate(prompt: String): String = slot.run { name ->
-            val now = running.incrementAndGet()
-            maxRunning.accumulateAndGet(now) { a, b -> maxOf(a, b) }
-            try {
-                delay(workMs)
-                completed.incrementAndGet()
-                "$name: done"
-            } finally {
-                running.decrementAndGet()
-            }
-        }
-    }
-
-    private fun slotModel(queueMs: Long, genMs: Long, workMs: Long) =
-        SlotModel(queueMs, genMs, workMs).also { kotlinx.coroutines.runBlocking { it.slot.load { "model" } } }
-
     @Test
     fun `concurrent requests are serialized and the overflow gets 503 with retry-after`() {
         val model = slotModel(queueMs = 300, genMs = 5_000, workMs = 400)
@@ -297,12 +272,13 @@ class HttpApiHardeningTest {
                     // expected: gave up after 100 ms
                 }
             }
-            // The abandoned generations still run one at a time and finish; the next caller
-            // queues behind them and is answered.
+            // The first abandoned request was already generating: that native call finishes.
+            // The two that were still queued are dropped when their clients go (no generation
+            // for nobody). The next caller queues behind the running one and is answered.
             val r = httpPost(j.url + chat, body)
             assertEquals(r.body, 200, r.status)
             assertEquals(1, model.maxRunning.get())
-            assertEquals(4, model.completed.get())
+            assertEquals(2, model.completed.get())
             assertTrue(!model.slot.isBusy)
         }
     }

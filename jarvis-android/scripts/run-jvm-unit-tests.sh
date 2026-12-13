@@ -20,7 +20,7 @@ REPO="$(cd "$APP/../../.." && pwd)"
 
 # Sources under unit test. Add a file here when a new test needs it; it must not import
 # android.* (other than android.util.Log), androidx.* or MediaPipe.
-SOURCES=(BackendRouter Backoff BoundedAsyncRunner ChatRequest GatewayClient GatewayConfig GatewayHealthMonitor GatewayProtocol HealthReport HttpApiServer LocalModel ModelSlot NetworkSnapshot PowerGuard ReconnectLoop RequestGuard ServiceLifecycle TelegramAccess)
+SOURCES=(BackendRouter Backoff BoundedAsyncRunner ChatRequest ClientWatch GatewayClient GatewayConfig GatewayHealthMonitor GatewayProtocol HealthReport HttpApiServer LocalModel ModelSlot NetworkSnapshot PowerGuard ReconnectLoop RequestGuard ServiceLifecycle TelegramAccess)
 
 M=https://repo1.maven.org/maven2
 JARS=(

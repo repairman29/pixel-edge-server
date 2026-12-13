@@ -115,3 +115,33 @@ fun httpGet(url: String, headers: Map<String, String> = emptyMap()): HttpResult 
     headers.forEach { (k, v) -> b.header(k, v) }
     testHttp.newCall(b.build()).execute().use { return HttpResult(it.code, it.headers, it.body?.string().orEmpty()) }
 }
+
+/**
+ * A LocalModel backed by a real ModelSlot, like LlmEngine, with a slow fake generation.
+ * [started] counts generations that got the model; [completed] those that finished.
+ */
+class SlotModel(queueMs: Long, genMs: Long, @Volatile var workMs: Long) : LocalModel {
+    val slot = ModelSlot<String>(closeModel = {}, queueTimeoutMs = queueMs, generationTimeoutMs = genMs)
+    val running = AtomicInteger()
+    val maxRunning = AtomicInteger()
+    val started = AtomicInteger()
+    val completed = AtomicInteger()
+    override val isReady get() = slot.isLoaded
+    override val isLoading get() = slot.isLoading
+    override val loadError: String? = null
+    override suspend fun generate(prompt: String): String = slot.run { name ->
+        started.incrementAndGet()
+        val now = running.incrementAndGet()
+        maxRunning.accumulateAndGet(now) { a, b -> maxOf(a, b) }
+        try {
+            kotlinx.coroutines.delay(workMs)
+            completed.incrementAndGet()
+            "$name: done"
+        } finally {
+            running.decrementAndGet()
+        }
+    }
+}
+
+fun slotModel(queueMs: Long, genMs: Long, workMs: Long) =
+    SlotModel(queueMs, genMs, workMs).also { kotlinx.coroutines.runBlocking { it.slot.load { "model" } } }
