@@ -1,0 +1,76 @@
+{
+  "description": "Jarvis app local API (HttpApiServer, 127.0.0.1:9090) as the gateways call it. Producer: jarvis-android (JarvisApiContractTest). Consumers: pixel-agent-v2/server.py (test_contracts.py) and pixel-agent-v2/src/main.rs (contract tests). Each case pins the status, Retry-After and error text the producer sends, and what a consumer must do with it.",
+  "endpoint": "/v1/chat/completions",
+  "request": {
+    "model": "gemma-2b",
+    "messages": [{"role": "user", "content": "ping"}],
+    "max_tokens": 512
+  },
+  "cases": [
+    {
+      "name": "reply",
+      "state": {"model": "ready", "reply": "pong from jarvis"},
+      "status": 200,
+      "retry_after_s": null,
+      "body": {
+        "id": "chatcmpl-jarvis-1",
+        "object": "chat.completion",
+        "created": 1765500000,
+        "model": "jarvis-npu",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "pong from jarvis"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+      },
+      "consumer": "use_reply"
+    },
+    {
+      "name": "model_not_loaded",
+      "state": {"model": "not_loaded"},
+      "status": 503,
+      "retry_after_s": null,
+      "body": {"error": "Model not loaded"},
+      "error_contains": "Model not loaded",
+      "consumer": "fall_back"
+    },
+    {
+      "name": "thermal_guard_block",
+      "state": {"model": "ready", "guard": "block", "battery_temp_c": 47.0},
+      "status": 503,
+      "retry_after_s": 60,
+      "body": {"error": "Local inference paused: battery temperature 47.0°C (blocks at 45.0, resumes at 42.0)", "retry_after_ms": 60000},
+      "error_contains": "Local inference paused",
+      "consumer": "fall_back_and_wait"
+    },
+    {
+      "name": "throttle_cooldown",
+      "state": {"model": "ready", "guard": "throttle_cooldown", "battery_temp_c": 41.0, "wait_ms": 15000},
+      "status": 503,
+      "retry_after_s": 15,
+      "body": {"error": "Local inference throttled (battery temperature 41.0°C); next slot in 15s", "retry_after_ms": 15000},
+      "error_contains": "throttled",
+      "consumer": "fall_back_and_wait"
+    },
+    {
+      "name": "model_busy",
+      "state": {"model": "busy", "retry_after_ms": 30000},
+      "status": 503,
+      "retry_after_s": 30,
+      "body": {"error": "Local model busy with another request; retry in 30s"},
+      "error_contains": "busy",
+      "consumer": "fall_back_and_wait"
+    },
+    {
+      "name": "generation_timeout",
+      "state": {"model": "timeout", "timeout_ms": 120000},
+      "status": 504,
+      "retry_after_s": null,
+      "body": {"error": "Local model did not answer within 120s"},
+      "error_contains": "did not answer",
+      "consumer": "fall_back"
+    }
+  ],
+  "producer_only": [
+    {"name": "dns_rebinding", "headers": {"Host": "evil.example:9090"}, "status": 403, "error_contains": "Host"},
+    {"name": "cross_site", "headers": {"Sec-Fetch-Site": "cross-site"}, "status": 403, "error_contains": "cross-site"},
+    {"name": "form_post", "headers": {"Content-Type": "text/plain"}, "status": 415, "error_contains": "application/json"}
+  ]
+}

@@ -30,7 +30,7 @@ import java.io.IOException
  */
 class HttpApiServer(
     private val port: Int = 9192,
-    private val llmEngine: LlmEngine,
+    private val llmEngine: LocalModel,
     host: String = DEFAULT_HOST,
     private val diagnostics: (() -> JSONObject)? = null,
     private val onLoadModel: (() -> Unit)? = null,
@@ -68,10 +68,12 @@ class HttpApiServer(
         val readsBody = method == Method.POST && (path == "/infer" || path == "/v1/chat/completions")
         RequestGuard.check(method.name, session.headers, readsBody)?.let { rejection ->
             Log.w(TAG, "refused $method $path: ${rejection.message}")
+            // The body was never read; on a keep-alive connection it would be parsed as the next
+            // request (a stray 400 for the client's next call). Close the connection instead.
             return newFixedLengthResponse(
                 statusOf(rejection.status), JSON_TYPE,
                 JSONObject().put("error", rejection.message).toString()
-            )
+            ).apply { closeConnection(true) }
         }
 
         return when {

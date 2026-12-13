@@ -13,7 +13,7 @@ import kotlinx.coroutines.withContext
  * The native model lives in a [ModelSlot]: one generation at a time, bounded queue wait and
  * generation timeout, one load at a time, and never closed while a generation is running on it.
  */
-class LlmEngine(private val context: Context) {
+class LlmEngine(private val context: Context) : LocalModel {
 
     companion object {
         private const val TAG = "LlmEngine"
@@ -37,13 +37,13 @@ class LlmEngine(private val context: Context) {
         generationTimeoutMs = GENERATION_TIMEOUT_MS
     )
 
-    val isReady: Boolean get() = slot.isLoaded
+    override val isReady: Boolean get() = slot.isLoaded
 
     /** A load is in progress; a second one would be refused. */
-    val isLoading: Boolean get() = slot.isLoading
+    override val isLoading: Boolean get() = slot.isLoading
 
     @Volatile
-    var loadError: String? = null
+    override var loadError: String? = null
         private set
 
     @Volatile
@@ -121,7 +121,7 @@ class LlmEngine(private val context: Context) {
      * [QUEUE_TIMEOUT_MS] ([ModelBusyException]); a reply that takes longer than
      * [GENERATION_TIMEOUT_MS] raises [ModelTimeoutException].
      */
-    suspend fun generate(prompt: String): String = slot.run { engine ->
+    override suspend fun generate(prompt: String): String = slot.run { engine ->
         Log.d(TAG, "Generating for prompt (${prompt.length} chars) using ${activeBackend?.name ?: "unknown"} backend")
         val startTime = System.currentTimeMillis()
         val result = engine.generateResponse(prompt)
@@ -143,23 +143,6 @@ class LlmEngine(private val context: Context) {
         } else {
             "Not ready${loadError?.let { ": $it" } ?: ""}"
         }
-    }
-
-    /**
-     * Build a simple chat-style prompt from a list of messages.
-     * Works with Gemma instruct models.
-     */
-    fun buildChatPrompt(messages: List<Pair<String, String>>): String {
-        val sb = StringBuilder()
-        for ((role, content) in messages) {
-            when (role) {
-                "system" -> sb.append("<start_of_turn>user\n[System: $content]\n<end_of_turn>\n")
-                "user"   -> sb.append("<start_of_turn>user\n$content\n<end_of_turn>\n")
-                "assistant" -> sb.append("<start_of_turn>model\n$content\n<end_of_turn>\n")
-            }
-        }
-        sb.append("<start_of_turn>model\n")
-        return sb.toString()
     }
 
     /** Unloads the model; a generation in progress finishes first, then the model is closed. */

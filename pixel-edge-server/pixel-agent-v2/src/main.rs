@@ -16,11 +16,17 @@
 //! (scheme case-insensitive, constant-time compare). Without one, any app on the phone can use
 //! /chat through the loopback port, so set it.
 //!
+//! Routes: GET / and GET /health (liveness), POST /chat ({"message"} -> {"reply"}), and
+//! POST /v1/chat/completions (OpenAI shape, the contract in contracts/gateway_chat.json that the
+//! Jarvis app's GatewayClient speaks; before it existed, the app pointed at this gateway passed
+//! its health check and then got 404 for every message). When Jarvis and the optional Hugging
+//! Face fallback both fail, /v1/chat/completions answers 502 so the app uses its local model.
+//!
 //! Timeouts: REFLEXIVE_TIMEOUT_SECS (default 60) for Jarvis, HF_TIMEOUT_SECS (default 30) for
 //! the Hugging Face fallback, so a hung backend costs at most their sum per request.
 
 use axum::{
-    extract::{Request, State},
+    extract::{Extension, Request, State},
     http::{header, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -68,8 +74,38 @@ struct Choice {
     message: Option<ChatMessage>,
 }
 
-fn reflexive_url() -> String {
-    std::env::var("REFLEXIVE_URL").unwrap_or_else(|_| "http://127.0.0.1:9090".to_string())
+/// Where /chat and /v1/chat/completions get replies from. Read from env once at startup;
+/// tests point it at a fake Jarvis and turn the Hugging Face fallback off.
+#[derive(Debug, Clone)]
+struct Upstream {
+    reflexive_url: String,
+    reflexive_model: String,
+    reflexive_timeout_secs: u64,
+    hf_fallback: bool,
+}
+
+impl Upstream {
+    fn from_env() -> Self {
+        Upstream {
+            reflexive_url: std::env::var("REFLEXIVE_URL")
+                .unwrap_or_else(|_| "http://127.0.0.1:9090".to_string()),
+            reflexive_model: std::env::var("REFLEXIVE_MODEL")
+                .unwrap_or_else(|_| "gemma-3b".to_string()),
+            reflexive_timeout_secs: env_secs("REFLEXIVE_TIMEOUT_SECS", 60),
+            hf_fallback: true,
+        }
+    }
+
+    /// Jarvis at `url`, no Hugging Face fallback (tests).
+    #[cfg(test)]
+    fn jarvis_only(url: &str) -> Self {
+        Upstream {
+            reflexive_url: url.to_string(),
+            reflexive_model: "gemma-3b".to_string(),
+            reflexive_timeout_secs: 5,
+            hf_fallback: false,
+        }
+    }
 }
 
 /// Seconds from env `name`, else `default` (also for 0 or junk: a zero timeout is never meant).
@@ -99,22 +135,15 @@ fn describe_jarvis_error(status: u16, body: &str) -> String {
     format!("Jarvis returned {}: {}", status, detail)
 }
 
-fn reflexive_model() -> String {
-    std::env::var("REFLEXIVE_MODEL").unwrap_or_else(|_| "gemma-3b".to_string())
-}
-
-async fn call_reflexive(user_message: &str) -> Result<String, String> {
-    let base = reflexive_url().trim_end_matches('/').to_string();
+async fn call_reflexive(up: &Upstream, user_message: &str) -> Result<String, String> {
+    let base = up.reflexive_url.trim_end_matches('/').to_string();
     let url = format!("{}/v1/chat/completions", base);
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(env_secs(
-            "REFLEXIVE_TIMEOUT_SECS",
-            60,
-        )))
+        .timeout(std::time::Duration::from_secs(up.reflexive_timeout_secs))
         .build()
         .map_err(|e| e.to_string())?;
     let body = ChatCompletionRequest {
-        model: reflexive_model(),
+        model: up.reflexive_model.clone(),
         messages: vec![ChatMessage {
             role: "user".to_string(),
             content: user_message.to_string(),
@@ -149,7 +178,22 @@ async fn call_reflexive(user_message: &str) -> Result<String, String> {
     })
 }
 
-async fn chat(Json(body): Json<ChatRequest>) -> Response {
+/// Jarvis first, then (if enabled) Hugging Face. Err carries Jarvis's error.
+async fn reply_for(up: &Upstream, message: &str) -> Result<String, String> {
+    match call_reflexive(up, message).await {
+        Ok(r) => Ok(r),
+        Err(e) => {
+            if up.hf_fallback {
+                if let Ok(r) = call_hf_fallback(message).await {
+                    return Ok(r);
+                }
+            }
+            Err(e)
+        }
+    }
+}
+
+async fn chat(Extension(up): Extension<Arc<Upstream>>, Json(body): Json<ChatRequest>) -> Response {
     if body.message.trim().is_empty() {
         return (
             StatusCode::BAD_REQUEST,
@@ -157,17 +201,80 @@ async fn chat(Json(body): Json<ChatRequest>) -> Response {
         )
             .into_response();
     }
-    let reply = match call_reflexive(&body.message).await {
-        Ok(r) => r,
-        Err(ref e) => {
-            if let Ok(r) = call_hf_fallback(&body.message).await {
-                r
-            } else {
-                format!("[Error: {}]", e)
-            }
-        }
-    };
+    let reply = reply_for(&up, &body.message)
+        .await
+        .unwrap_or_else(|e| format!("[Error: {}]", e));
     Json(ChatResponse { reply }).into_response()
+}
+
+/// The prompt an OpenAI-style request asks about: the last message's text (string content, or
+/// the text parts of multi-part content). None when there is no usable text.
+fn prompt_from_messages(body: &serde_json::Value) -> Option<String> {
+    let last = body.get("messages")?.as_array()?.last()?;
+    let text = match last.get("content")? {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(parts) => parts
+            .iter()
+            .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => return None,
+    };
+    let text = text.trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+fn completion_body(model: &str, reply: &str, created: u64) -> serde_json::Value {
+    serde_json::json!({
+        "id": format!("chatcmpl-pixel-agent-v2-{}", created),
+        "object": "chat.completion",
+        "created": created,
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "message": { "role": "assistant", "content": reply },
+            "finish_reason": "stop"
+        }],
+        "usage": { "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0 }
+    })
+}
+
+/// OpenAI-compatible chat for the Jarvis app's GatewayClient (contracts/gateway_chat.json).
+/// Tools in the request are accepted and ignored: this gateway never asks for tool calls.
+async fn chat_completions(
+    Extension(up): Extension<Arc<Upstream>>,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    let Some(prompt) = prompt_from_messages(&body) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": { "message": "'messages' must end with a message that has text content", "type": "invalid_request_error" }
+            })),
+        )
+            .into_response();
+    };
+    let model = body
+        .get("model")
+        .and_then(|m| m.as_str())
+        .filter(|m| !m.is_empty() && m.len() <= 128)
+        .unwrap_or("pixel-agent-v2")
+        .to_string();
+    match reply_for(&up, &prompt).await {
+        Ok(reply) => {
+            let created = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            Json(completion_body(&model, &reply, created)).into_response()
+        }
+        // 502: the gateway is up but has no backend; the app then falls back to its local model.
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": { "message": e, "type": "upstream_unavailable" } })),
+        )
+            .into_response(),
+    }
 }
 
 /// Hugging Face Inference API fallback when Jarvis is down (free tier; set HF_TOKEN).
@@ -414,11 +521,13 @@ async fn guard_mw(State(guard): State<Arc<Guard>>, req: Request, next: Next) -> 
     next.run(req).await
 }
 
-fn app(guard: Guard) -> Router {
+fn app(guard: Guard, upstream: Upstream) -> Router {
     Router::new()
         .route("/", get(|| async { "pixel-agent-v2 ok" }))
         .route("/health", get(|| async { "ok" }))
         .route("/chat", post(chat))
+        .route("/v1/chat/completions", post(chat_completions))
+        .layer(Extension(Arc::new(upstream)))
         .layer(middleware::from_fn_with_state(Arc::new(guard), guard_mw))
 }
 
@@ -470,7 +579,7 @@ async fn main() {
     };
     println!("Gateway listening on http://{}", addr);
 
-    if let Err(e) = axum::serve(listener, app(guard)).await {
+    if let Err(e) = axum::serve(listener, app(guard, Upstream::from_env())).await {
         eprintln!("error: server stopped: {}", e);
         std::process::exit(1);
     }
@@ -596,7 +705,14 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let guard = Guard::new(addr, vec![], vec![]);
-        tokio::spawn(async move { axum::serve(listener, app(guard)).await.unwrap() });
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app(guard, Upstream::jarvis_only("http://127.0.0.1:9")),
+            )
+            .await
+            .unwrap()
+        });
         let port = addr.port();
 
         let ok = raw(
@@ -762,7 +878,14 @@ mod tests {
     async fn serve_with(guard: Guard) -> SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app(guard)).await.unwrap() });
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app(guard, Upstream::jarvis_only("http://127.0.0.1:9")),
+            )
+            .await
+            .unwrap()
+        });
         addr
     }
 
@@ -786,7 +909,14 @@ mod tests {
             ..base
         }
         .with_token(Arc::new(|| Some("s3cret".to_string())));
-        tokio::spawn(async move { axum::serve(listener, app(guard)).await.unwrap() });
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app(guard, Upstream::jarvis_only("http://127.0.0.1:9")),
+            )
+            .await
+            .unwrap()
+        });
         let port = addr.port();
 
         let health = raw(
@@ -829,5 +959,280 @@ mod tests {
         let addr = serve_with(g).await;
         let r = raw(addr, "POST /chat HTTP/1.1\r\nHost: evil.example\r\nAuthorization: Bearer t\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string()).await;
         assert!(r.starts_with("http/1.1 403"), "{}", r);
+    }
+}
+
+/// Cross-language contract tests: the fixtures in <repo>/contracts are shared with the Jarvis
+/// app (Kotlin) and server.py (Python), so all three agree on the wire format.
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+    use serde_json::Value;
+    use std::sync::Mutex;
+
+    const JARVIS_API: &str = include_str!("../../../contracts/jarvis_api.json");
+    const GATEWAY_CHAT: &str = include_str!("../../../contracts/gateway_chat.json");
+
+    fn fixture(text: &str) -> Value {
+        serde_json::from_str(text).expect("contract fixture is valid JSON")
+    }
+
+    fn jpath<'a>(v: &'a Value, path: &str) -> Option<&'a Value> {
+        path.split('.')
+            .try_fold(v, |cur, part| match part.parse::<usize>() {
+                Ok(i) if cur.is_array() => cur.get(i),
+                _ => cur.get(part),
+            })
+    }
+
+    type Seen = Arc<Mutex<Vec<(String, Option<String>, Value)>>>;
+
+    /// A fake Jarvis answering every request with one jarvis_api.json case; records requests.
+    async fn fake_jarvis(case: Value) -> (String, Seen) {
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let handler = move |req_headers: axum::http::HeaderMap,
+                            uri: axum::http::Uri,
+                            body: axum::body::Bytes| {
+            let case = case.clone();
+            let log = log.clone();
+            async move {
+                let ctype = req_headers
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                let json: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                log.lock()
+                    .unwrap()
+                    .push((uri.path().to_string(), ctype, json));
+                let status = StatusCode::from_u16(case["status"].as_u64().unwrap() as u16).unwrap();
+                let mut resp = (status, Json(case["body"].clone())).into_response();
+                if let Some(s) = case["retry_after_s"].as_u64() {
+                    resp.headers_mut()
+                        .insert(header::RETRY_AFTER, s.to_string().parse().unwrap());
+                }
+                resp
+            }
+        };
+        let router = Router::new().route("/v1/chat/completions", post(handler));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        (format!("http://{}", addr), seen)
+    }
+
+    #[test]
+    fn fixtures_are_self_consistent() {
+        let api = fixture(JARVIS_API);
+        for case in api["cases"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            if let Some(needle) = case.get("error_contains").and_then(|v| v.as_str()) {
+                let err = case["body"]["error"].as_str().unwrap();
+                assert!(
+                    err.contains(needle),
+                    "{}: {:?} lacks {:?}",
+                    name,
+                    err,
+                    needle
+                );
+            }
+            let status = case["status"].as_u64().unwrap();
+            assert_eq!(status == 200, case["consumer"] == "use_reply", "{}", name);
+            if case["consumer"] == "fall_back_and_wait" {
+                assert!(case["retry_after_s"].as_u64().is_some(), "{}", name);
+            }
+        }
+    }
+
+    /// Consumer side of contracts/jarvis_api.json: what call_reflexive does with each answer.
+    #[tokio::test]
+    async fn consumes_every_jarvis_api_case() {
+        let api = fixture(JARVIS_API);
+        for case in api["cases"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let (url, seen) = fake_jarvis(case.clone()).await;
+            let got = call_reflexive(&Upstream::jarvis_only(&url), "ping").await;
+            match case["consumer"].as_str().unwrap() {
+                "use_reply" => assert_eq!(
+                    got.as_deref(),
+                    Ok(case["state"]["reply"].as_str().unwrap()),
+                    "{}",
+                    name
+                ),
+                _ => {
+                    let err = got.expect_err(name).to_lowercase();
+                    let needle = case["error_contains"].as_str().unwrap().to_lowercase();
+                    assert!(err.contains(&needle), "{}: {}", name, err);
+                }
+            }
+            // The request we sent matches the producer's documented request shape.
+            let seen = seen.lock().unwrap();
+            let (path, ctype, body) = &seen[0];
+            assert_eq!(path, api["endpoint"].as_str().unwrap());
+            assert!(ctype
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("application/json"));
+            assert_eq!(body["messages"][0]["role"], "user");
+            assert_eq!(body["messages"][0]["content"], "ping");
+            for key in api["request"].as_object().unwrap().keys() {
+                assert!(body.get(key).is_some(), "{}: request lacks {}", name, key);
+            }
+        }
+    }
+
+    async fn post_json(
+        addr: SocketAddr,
+        path: &str,
+        token: Option<&str>,
+        body: &Value,
+    ) -> (u16, Value) {
+        let mut req = reqwest::Client::new()
+            .post(format!("http://{}{}", addr, path))
+            .json(body);
+        if let Some(t) = token {
+            req = req.bearer_auth(t);
+        }
+        let res = req.send().await.unwrap();
+        let status = res.status().as_u16();
+        (status, res.json().await.unwrap_or(Value::Null))
+    }
+
+    async fn gateway(upstream: Upstream, token: &str) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let t = token.to_string();
+        let guard = Guard::new(addr, vec![], vec![]).with_token(Arc::new(move || Some(t.clone())));
+        tokio::spawn(async move { axum::serve(listener, app(guard, upstream)).await.unwrap() });
+        addr
+    }
+
+    /// Producer side of contracts/gateway_chat.json: the app's request gets an answer it parses.
+    #[tokio::test]
+    async fn serves_the_gateway_chat_contract() {
+        let api = fixture(JARVIS_API);
+        let contract = fixture(GATEWAY_CHAT);
+        let reply_case = api["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "reply")
+            .unwrap()
+            .clone();
+        let (jarvis, _) = fake_jarvis(reply_case.clone()).await;
+        let addr = gateway(Upstream::jarvis_only(&jarvis), "tok").await;
+
+        let health = reqwest::get(format!(
+            "http://{}{}",
+            addr,
+            contract["health"]["path"].as_str().unwrap()
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            health.status().as_u16() as u64,
+            contract["health"]["status"].as_u64().unwrap()
+        );
+
+        let path = contract["chat"]["path"].as_str().unwrap();
+        let (status, body) = post_json(addr, path, Some("tok"), &contract["request"]).await;
+        assert_eq!(status, 200, "{}", body);
+        for p in contract["response"]["required_paths"].as_array().unwrap() {
+            assert!(
+                jpath(&body, p.as_str().unwrap()).is_some(),
+                "missing {} in {}",
+                p,
+                body
+            );
+        }
+        for (p, want) in contract["response"]["fixed"].as_object().unwrap() {
+            assert_eq!(jpath(&body, p), Some(want), "{}", p);
+        }
+        assert_eq!(
+            jpath(&body, "choices.0.message.content").and_then(|c| c.as_str()),
+            reply_case["state"]["reply"].as_str()
+        );
+
+        let unauthorized = contract["auth"]["unauthorized_status"].as_u64().unwrap() as u16;
+        assert_eq!(
+            post_json(addr, path, None, &contract["request"]).await.0,
+            unauthorized
+        );
+        assert_eq!(
+            post_json(addr, path, Some("wrong"), &contract["request"])
+                .await
+                .0,
+            unauthorized
+        );
+    }
+
+    /// When Jarvis can't answer, the app must see an "unavailable" status so it falls back.
+    #[tokio::test]
+    async fn upstream_failure_is_an_unavailable_status_with_an_error_object() {
+        let contract = fixture(GATEWAY_CHAT);
+        let unavailable: Vec<u16> = contract["unavailable_statuses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as u16)
+            .collect();
+        let path = contract["chat"]["path"].as_str().unwrap();
+
+        // Jarvis process gone (connection refused) and Jarvis refusing (thermal guard).
+        let api = fixture(JARVIS_API);
+        let guard_case = api["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "thermal_guard_block")
+            .unwrap()
+            .clone();
+        let (hot_jarvis, _) = fake_jarvis(guard_case).await;
+        for upstream in [
+            Upstream::jarvis_only("http://127.0.0.1:9"),
+            Upstream::jarvis_only(&hot_jarvis),
+        ] {
+            let addr = gateway(upstream, "tok").await;
+            let (status, body) = post_json(addr, path, Some("tok"), &contract["request"]).await;
+            assert!(unavailable.contains(&status), "{} {}", status, body);
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| !m.is_empty()),
+                "{}",
+                body
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_completions_rejects_requests_without_text() {
+        let addr = gateway(Upstream::jarvis_only("http://127.0.0.1:9"), "tok").await;
+        for bad in [
+            serde_json::json!({}),
+            serde_json::json!({"messages": []}),
+            serde_json::json!({"messages": [{"role": "user", "content": "   "}]}),
+            serde_json::json!({"messages": [{"role": "user", "content": 42}]}),
+        ] {
+            let (status, body) = post_json(addr, "/v1/chat/completions", Some("tok"), &bad).await;
+            assert_eq!(status, 400, "{} -> {}", bad, body);
+        }
+    }
+
+    #[test]
+    fn prompt_is_the_last_message_text() {
+        let multi = serde_json::json!({"messages": [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "image_url"}, {"type": "text", "text": "b"}]}
+        ]});
+        assert_eq!(prompt_from_messages(&multi).as_deref(), Some("a b"));
+        let contract = fixture(GATEWAY_CHAT);
+        assert_eq!(
+            prompt_from_messages(&contract["request"]).as_deref(),
+            Some("ping")
+        );
+        let body = completion_body("auto", "hi", 7);
+        assert_eq!(body["choices"][0]["message"]["content"], "hi");
+        assert_eq!(body["created"], 7);
     }
 }

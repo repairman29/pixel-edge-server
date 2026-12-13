@@ -39,6 +39,12 @@ adb push target/aarch64-unknown-linux-gnu/release/pixel-agent-v2 /sdcard/jarvis/
 
 All runtime is on the Pixel: no Mac in the loop.
 
+The Jarvis app's `GatewayClient` uses the OpenAI-shaped route instead of `/chat`: `GET /health`,
+then `POST /v1/chat/completions` (last message is the prompt). It answers in the OpenAI
+`chat.completion` shape, 400 when there is no message text, and 502 with an `error` object when
+neither Jarvis nor the HF fallback answers, so the app falls back to its own local model. The
+request and response are pinned in [`contracts/gateway_chat.json`](../../contracts/README.md).
+
 ## Config (on device)
 
 - **REFLEXIVE_URL**, default `http://127.0.0.1:9090` (Jarvis on same Pixel). Leave unset unless you point at another host.
