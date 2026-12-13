@@ -22,14 +22,16 @@ Security contract (phone-side version of the Froogle local-daemon contract)
   1. Bind: BIND_HOST, default 127.0.0.1. The Mac reaches the gateway through
      `adb forward tcp:18790 tcp:18790`, and adbd connects to the PHONE's loopback, so 127.0.0.1
      is all adb needs. The old 0.0.0.0 bind also exposed the gateway (SMS send, inbox read) on
-     Wi-Fi / cellular / Tailscale. Set BIND_HOST=0.0.0.0 only on purpose; it prints a warning.
+     Wi-Fi / cellular / Tailscale. Set BIND_HOST=0.0.0.0 only on purpose: any non-loopback
+     bind refuses to start without a bearer token (item 5), and prints a warning with one.
   2. Host header must be 127.0.0.1:<port>, localhost:<port> or [::1]:<port> (plus the bound
      non-wildcard host, plus GATEWAY_ALLOWED_HOSTS). Blocks DNS rebinding.
   3. If an Origin header is present it must be exactly http://<Host> or listed in
      GATEWAY_ALLOWED_ORIGINS. No CORS headers are sent (the old `Access-Control-Allow-Origin: *`
      let any web page in the Mac's browser read the SMS inbox through the adb forward).
   4. POST bodies must be Content-Type application/json and a JSON object (415 / 400), capped
-     at GATEWAY_MAX_BODY bytes (413). A text/plain "simple" cross-site POST can no longer fire
+     at GATEWAY_MAX_BODY bytes (413, default 1 MiB), with a Content-Length (chunked: 411).
+     NaN / Infinity and invalid UTF-8 are malformed JSON (400). A text/plain "simple" cross-site POST can no longer fire
      an SMS.
   5. Optional bearer token: GATEWAY_TOKEN, else the file GATEWAY_TOKEN_FILE (default
      ~/.config/pixel-gateway/token, stripped). OFF when neither exists, so the live phone flow
@@ -89,7 +91,20 @@ PORT = int(os.environ.get("PORT", "18790"))
 BIND_HOST = os.environ.get("BIND_HOST", "127.0.0.1").strip() or "127.0.0.1"
 REFLEXIVE_URL = os.environ.get("REFLEXIVE_URL", "http://127.0.0.1:9090")
 INBOUND_SYNC_URL = os.environ.get("INBOUND_SYNC_URL", "http://127.0.0.1:8795/incoming")
-MAX_BODY = int(os.environ.get("GATEWAY_MAX_BODY", str(1024 * 1024)))
+DEFAULT_MAX_BODY = 1024 * 1024
+
+
+def _max_body_env():
+    """GATEWAY_MAX_BODY in bytes. A typo or a non-positive value keeps the 1 MiB default
+    instead of crashing at import (which took the gateway down at boot) or disabling the cap."""
+    try:
+        value = int(os.environ.get("GATEWAY_MAX_BODY", DEFAULT_MAX_BODY))
+    except ValueError:
+        return DEFAULT_MAX_BODY
+    return value if value > 0 else DEFAULT_MAX_BODY
+
+
+MAX_BODY = _max_body_env()
 SMS_MAX_LEN = int(os.environ.get("SMS_MAX_LEN", "1600"))
 SMS_RATE_PER_MIN = int(os.environ.get("SMS_RATE_PER_MIN", "10"))
 # Per-connection socket timeout (seconds). Applies to reading the request line, headers, body.
@@ -164,6 +179,22 @@ def token_matches(header_value, token):
         return False
     supplied = parts[1].strip()
     return bool(supplied) and hmac.compare_digest(supplied.encode("utf-8"), token.encode("utf-8"))
+
+
+def bind_refusal(host, token):
+    """Why the gateway must not start on `host`, or None.
+
+    Loopback is always fine. Any other address (0.0.0.0, ::, a LAN or Tailscale IP) puts SMS
+    send and inbox read on the network, so it needs a bearer token, as SECURITY.md says. Before
+    this the gateway only printed a warning and served every route unauthenticated.
+    """
+    if is_loopback(host):
+        return None
+    if token:
+        return None
+    return (f"refusing to bind {host}: a non-loopback bind needs a bearer token. Set GATEWAY_TOKEN "
+            f"or write one to {gateway_token_file()}, or use BIND_HOST=127.0.0.1 (adb forward "
+            "only needs loopback).")
 
 
 def camera_dirs():
@@ -663,6 +694,11 @@ SMS_LIMITER = RateLimiter(SMS_RATE_PER_MIN)
 # HTTP
 # ---------------------------------------------------------------------------
 
+def _reject_constant(name):
+    """json.loads accepts NaN / Infinity / -Infinity, which are not JSON; refuse them (400)."""
+    raise ValueError(f"{name} is not valid JSON")
+
+
 class GatewayHandler(http.server.BaseHTTPRequestHandler):
     server_version = "pixel-agent-v2"
     sys_version = ""
@@ -719,12 +755,20 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
         token = gateway_token()
         if token and not (self.command == "GET" and path in PUBLIC_GET_PATHS):
             if not token_matches(self.headers.get("Authorization"), token):
-                self._send_json(401, {"status": "error", "error": "unauthorized: missing or invalid bearer token"})
+                # RFC 6750: say which scheme is expected. Never echo the supplied value.
+                self._send_json(401, {"status": "error", "error": "unauthorized: missing or invalid bearer token"},
+                                headers={"WWW-Authenticate": 'Bearer realm="pixel-gateway"'})
                 return False
         return True
 
     def _read_body(self):
         """Returns (ok, dict). On failure the error has been sent."""
+        if self.headers.get("Transfer-Encoding"):
+            # http.server does not decode chunked bodies: the body used to be read as empty
+            # ({}), so e.g. /chat answered a message nobody sent. Require a Content-Length.
+            self.close_connection = True
+            self._send_json(411, {"status": "error", "error": "Content-Length required (chunked bodies are not supported)"})
+            return False, None
         raw = self.headers.get("Content-Length")
         try:
             length = int(raw) if raw is not None else 0
@@ -750,7 +794,7 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
         if not data.strip():
             return True, {}
         try:
-            body = json.loads(data.decode("utf-8"))
+            body = json.loads(data.decode("utf-8"), parse_constant=_reject_constant)
         except Exception:
             self._send_json(400, {"status": "error", "error": "invalid json"})
             return False, None
@@ -1012,9 +1056,14 @@ def make_server(host=None, port=None):
 def main():
     if os.environ.get("GATEWAY_WAKELOCK", "1") != "0":
         acquire_wakelock()
+    refusal = bind_refusal(BIND_HOST, gateway_token())
+    if refusal:
+        print(f"error: {refusal}", file=sys.stderr)
+        sys.exit(2)
     if not is_loopback(BIND_HOST):
-        print(f"WARNING: binding {BIND_HOST}: the gateway (SMS send, inbox read) is reachable off-device. "
-              f"adb forward only needs 127.0.0.1.", file=sys.stderr)
+        print(f"WARNING: binding {BIND_HOST}: the gateway (SMS send, inbox read) is reachable off-device "
+              f"(token required on every route but GET / and /health). adb forward only needs 127.0.0.1.",
+              file=sys.stderr)
     if not gateway_token():
         print(f"note: no GATEWAY_TOKEN and no token file at {gateway_token_file()}; "
               "any local process or app on the phone can call every route.",

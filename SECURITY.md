@@ -97,7 +97,8 @@ LLM writes when you have chosen to give it tools.
 - `pixel-agent-v2/src/main.rs`: `--bind <host>`, then `BIND_HOST`, then `127.0.0.1`; `PORT`
   defaults to `18789`.
 
-Both print a warning when they bind a non-loopback address.
+A non-loopback bind (`0.0.0.0`, `::`, a LAN or Tailscale IP) refuses to start (exit 2) unless a
+bearer token is set; with a token, both print a warning at startup.
 
 Widen the bind only when a second machine really has to reach the phone without adb. When you
 do:

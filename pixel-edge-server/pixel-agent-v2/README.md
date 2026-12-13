@@ -50,10 +50,31 @@ request and response are pinned in [`contracts/gateway_chat.json`](../../contrac
 - **REFLEXIVE_URL**, default `http://127.0.0.1:9090` (Jarvis on same Pixel). Leave unset unless you point at another host.
 - **REFLEXIVE_MODEL**, default `gemma-3b`; override if your backend expects a different model name.
 - **PORT**, gateway listen port (default 18789).
-- **BIND_HOST** (or `--bind <host>`), listen address, default `127.0.0.1`. Set `0.0.0.0` only on purpose: it exposes `/chat` on Wi-Fi / cellular / Tailscale, and the gateway prints a warning.
+- **BIND_HOST** (or `--bind <host>`), listen address, default `127.0.0.1`. Set `0.0.0.0` only on purpose: it exposes `/chat` on Wi-Fi / cellular / Tailscale, so any non-loopback bind refuses to start (exit 2) unless a bearer token is set, and prints a warning when it does start.
 - **GATEWAY_TOKEN** / **GATEWAY_TOKEN_FILE** (default `~/.config/pixel-gateway/token`), bearer token, the same one `server.py` uses. When set, `/chat` needs `Authorization: Bearer <token>`; `GET /` and `GET /health` stay open. Without one, any app on the phone can use `/chat`, and the gateway prints a note at startup.
+- **GATEWAY_MAX_BODY**, request body cap in bytes (default 1 MiB, same as `server.py`); larger bodies get 413. An invalid or zero value keeps the default.
 - **REFLEXIVE_TIMEOUT_SECS** (default 60) and **HF_TIMEOUT_SECS** (default 30), how long `/chat` waits for Jarvis and then for the optional Hugging Face fallback (`HF_TOKEN`). Jarvis's own errors (model not loaded, busy, thermal guard, its 120 s generation timeout) come back as readable `[Error: …]` replies.
 - **GATEWAY_ALLOWED_HOSTS** / **GATEWAY_ALLOWED_ORIGINS**, comma-separated extras. The Rust gateway sends no CORS headers and answers 403 unless the `Host` header is `127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>` or the bound address (DNS-rebinding guard), and unless any `Origin` header is same-origin. Add a host here if you reach it by name (e.g. a Tailscale MagicDNS name with `BIND_HOST` set).
+
+## Troubleshooting
+
+Both gateways answer errors as JSON `{"status": "error", "error": "..."}`. Find the status below.
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| Exits at once with `error: refusing to bind 0.0.0.0` (exit 2) | Non-loopback `BIND_HOST` / `--bind` with no token | Set `GATEWAY_TOKEN` or write the token file, or use `BIND_HOST=127.0.0.1`. `adb forward` only needs loopback. |
+| `error: invalid bind host` (exit 2) | `BIND_HOST` is not an IP address (Rust) | Use an IP such as `127.0.0.1` or `::1`, not a hostname. |
+| `error: cannot listen on ...` | Port taken, usually a gateway that is already running | `pkill -f pixel-agent-v2` (or `pkill -f server.py` for :18790), then start again. |
+| `401` + `WWW-Authenticate: Bearer` | Token missing, wrong, or sent without the `Bearer ` prefix | Send `Authorization: Bearer $(cat ~/.config/pixel-gateway/token)`. The token is case-sensitive; the scheme is not. Rotated the file? It is re-read per request, so update the client, not the gateway. |
+| `403 forbidden: Host header not allowed` | Reached by a name or IP that is not loopback or the bound address | Add it to `GATEWAY_ALLOWED_HOSTS` (e.g. `my-pixel.tailnet.ts.net:18789`). |
+| `403 forbidden: cross-origin request` | A browser page sent an `Origin` header | Expected for web pages. Allow a specific origin with `GATEWAY_ALLOWED_ORIGINS`. |
+| `415` | Missing `Content-Type: application/json` | Add the header (`curl -H "Content-Type: application/json"`). |
+| `400 invalid json` | Malformed JSON, a non-object body, NaN/Infinity, or a wrong field type (e.g. `"message": 5`) | Check the body with `python3 -m json.tool`. `/chat` takes `{"message": "<text>"}`. |
+| `413` | Body over `GATEWAY_MAX_BODY` (default 1 MiB), checked against `Content-Length` before reading | Send less, or raise `GATEWAY_MAX_BODY` on the phone. |
+| `411` (`server.py` only) | Chunked body without `Content-Length` | Send a normal body; `curl -d` does. |
+| `502` on `/v1/chat/completions` | Neither Jarvis nor the HF fallback answered | The app falls back to its local model. Check that Jarvis is up: `curl -s http://127.0.0.1:9090/health`. |
+
+Auth is checked before the body: a request without a valid token gets 401, never 400 or 413.
 
 ## 503 / Jarvis crashes
 
