@@ -1,0 +1,318 @@
+{
+ "description": "Shared scenarios for the thermal/battery guardrails. Both implementations must give the same level at every step: jarvis-android PowerGuard (PowerGuardContractTest) and pixel-agent-v2/server.py EdgeGuard (test_contracts.py). Default limits only. Battery temperature, percentage and charging state; null = unknown.",
+ "limits": {
+  "throttle_temp_c": 40.0,
+  "block_temp_c": 45.0,
+  "resume_temp_c": 42.0,
+  "low_battery_pct": 15,
+  "resume_battery_pct": 20
+ },
+ "traces": [
+  {
+   "name": "heat_up_block_and_recover",
+   "why": "throttle at 40, block at 45, held until it cools to 42",
+   "steps": [
+    {
+     "temp_c": 35.0,
+     "pct": 80,
+     "charging": false,
+     "expect": "ok"
+    },
+    {
+     "temp_c": 39.9,
+     "pct": 80,
+     "charging": false,
+     "expect": "ok"
+    },
+    {
+     "temp_c": 40.0,
+     "pct": 80,
+     "charging": false,
+     "expect": "throttle"
+    },
+    {
+     "temp_c": 44.9,
+     "pct": 80,
+     "charging": false,
+     "expect": "throttle"
+    },
+    {
+     "temp_c": 45.0,
+     "pct": 80,
+     "charging": false,
+     "expect": "block",
+     "reasons": 1
+    },
+    {
+     "temp_c": 46.0,
+     "pct": 80,
+     "charging": false,
+     "expect": "block"
+    },
+    {
+     "temp_c": 44.0,
+     "pct": 80,
+     "charging": false,
+     "expect": "block"
+    },
+    {
+     "temp_c": 42.1,
+     "pct": 80,
+     "charging": false,
+     "expect": "block"
+    },
+    {
+     "temp_c": 42.0,
+     "pct": 80,
+     "charging": false,
+     "expect": "throttle"
+    },
+    {
+     "temp_c": 41.0,
+     "pct": 80,
+     "charging": false,
+     "expect": "throttle"
+    },
+    {
+     "temp_c": 39.9,
+     "pct": 80,
+     "charging": false,
+     "expect": "ok"
+    },
+    {
+     "temp_c": 30.0,
+     "pct": 80,
+     "charging": false,
+     "expect": "ok"
+    }
+   ]
+  },
+  {
+   "name": "no_flapping_at_block_threshold",
+   "why": "hovering around 45 must not toggle the block on and off",
+   "steps": [
+    {
+     "temp_c": 45.0,
+     "pct": 80,
+     "charging": false,
+     "expect": "block"
+    },
+    {
+     "temp_c": 44.9,
+     "pct": 80,
+     "charging": false,
+     "expect": "block"
+    },
+    {
+     "temp_c": 45.0,
+     "pct": 80,
+     "charging": false,
+     "expect": "block"
+    },
+    {
+     "temp_c": 44.0,
+     "pct": 80,
+     "charging": false,
+     "expect": "block"
+    },
+    {
+     "temp_c": 43.0,
+     "pct": 80,
+     "charging": false,
+     "expect": "block"
+    },
+    {
+     "temp_c": 45.5,
+     "pct": 80,
+     "charging": false,
+     "expect": "block"
+    },
+    {
+     "temp_c": 42.0,
+     "pct": 80,
+     "charging": false,
+     "expect": "throttle"
+    },
+    {
+     "temp_c": 44.9,
+     "pct": 80,
+     "charging": false,
+     "expect": "throttle"
+    },
+    {
+     "temp_c": 45.0,
+     "pct": 80,
+     "charging": false,
+     "expect": "block"
+    },
+    {
+     "temp_c": 42.0,
+     "pct": 80,
+     "charging": false,
+     "expect": "throttle"
+    }
+   ]
+  },
+  {
+   "name": "low_battery_block_and_recover",
+   "why": "block at <=15% unplugged, held until 20% or charging",
+   "steps": [
+    {
+     "temp_c": 30.0,
+     "pct": 16,
+     "charging": false,
+     "expect": "ok"
+    },
+    {
+     "temp_c": 30.0,
+     "pct": 15,
+     "charging": false,
+     "expect": "block",
+     "reasons": 1
+    },
+    {
+     "temp_c": 30.0,
+     "pct": 16,
+     "charging": false,
+     "expect": "block"
+    },
+    {
+     "temp_c": 30.0,
+     "pct": 19,
+     "charging": false,
+     "expect": "block"
+    },
+    {
+     "temp_c": 30.0,
+     "pct": 20,
+     "charging": false,
+     "expect": "ok"
+    },
+    {
+     "temp_c": 30.0,
+     "pct": 19,
+     "charging": false,
+     "expect": "ok"
+    },
+    {
+     "temp_c": 30.0,
+     "pct": 15,
+     "charging": false,
+     "expect": "block"
+    },
+    {
+     "temp_c": 30.0,
+     "pct": 15,
+     "charging": true,
+     "expect": "ok"
+    },
+    {
+     "temp_c": 30.0,
+     "pct": 14,
+     "charging": false,
+     "expect": "block"
+    },
+    {
+     "temp_c": 30.0,
+     "pct": 14,
+     "charging": null,
+     "expect": "ok"
+    },
+    {
+     "temp_c": 30.0,
+     "pct": 14,
+     "charging": false,
+     "expect": "block"
+    }
+   ]
+  },
+  {
+   "name": "unknown_readings_fail_open",
+   "why": "missing sensors never block, and they clear the latch",
+   "steps": [
+    {
+     "temp_c": null,
+     "pct": null,
+     "charging": null,
+     "expect": "ok"
+    },
+    {
+     "temp_c": 47.0,
+     "pct": 80,
+     "charging": false,
+     "expect": "block"
+    },
+    {
+     "temp_c": null,
+     "pct": 80,
+     "charging": false,
+     "expect": "ok"
+    },
+    {
+     "temp_c": 43.0,
+     "pct": 80,
+     "charging": false,
+     "expect": "throttle"
+    },
+    {
+     "temp_c": null,
+     "pct": null,
+     "charging": null,
+     "expect": "ok"
+    },
+    {
+     "temp_c": 30.0,
+     "pct": 80,
+     "charging": false,
+     "expect": "ok"
+    }
+   ]
+  },
+  {
+   "name": "heat_and_low_battery_together",
+   "why": "both reasons reported; each clears on its own",
+   "steps": [
+    {
+     "temp_c": 46.0,
+     "pct": 10,
+     "charging": false,
+     "expect": "block",
+     "reasons": 2
+    },
+    {
+     "temp_c": 41.0,
+     "pct": 10,
+     "charging": false,
+     "expect": "block",
+     "reasons": 1
+    },
+    {
+     "temp_c": 41.0,
+     "pct": 10,
+     "charging": true,
+     "expect": "throttle"
+    },
+    {
+     "temp_c": 38.0,
+     "pct": 10,
+     "charging": true,
+     "expect": "ok"
+    }
+   ]
+  }
+ ],
+ "soak": {
+  "description": "Deterministic random walk, regenerated by each test from this spec (no big fixture file). rng: x = (x * 6364136223846793005 + 1442695040888963407) mod 2^64, next() = x >> 33. Start: temp 35.0 C (kept in tenths), pct 60, not charging. Per step, in this order: temp_tenths += next() % 21 - 10, clamped to [250, 520]; if next() % 100 < 2: toggle charging; if next() % 7 == 0: pct += 1 when charging (max 100) else -= 1 (min 0); if next() % 500 == 0: this step's reading is unknown (temp, pct and charging all null). Level letters O/T/B per step.",
+  "seed": 20261213,
+  "steps": 20000,
+  "expected": {
+   "transitions": 476,
+   "counts": {
+    "O": 10259,
+    "T": 2920,
+    "B": 6821
+   },
+   "levels_sha256": "71fb04ec4f0a23c2d1f359f8f4f271b41a674b1ee236e7d5c7f7f8f3018598ac"
+  }
+ }
+}

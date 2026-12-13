@@ -40,6 +40,9 @@ saved in the app's private storage and used on every start (including after rebo
 Unit tests for the URL/token handling (`GatewayConfig.kt`, `GatewayClient.kt`) are in
 `app/src/test/`. CI runs every app unit test with `scripts/run-jvm-unit-tests.sh`, which needs
 only a JDK (no Android SDK or Gradle).
+Contract, end-to-end and soak tests shared with the gateways read the fixtures in
+[`contracts/`](../contracts/README.md); the end-to-end test also starts `server.py`, so it
+needs `python3` (it is skipped without one).
 
 ## Components
 

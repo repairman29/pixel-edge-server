@@ -14,10 +14,13 @@ CACHE="${1:-${HOME}/.cache/jarvis-jvm-tests}"
 APP="$(cd "$(dirname "${BASH_SOURCE[0]}")/../app/src" && pwd)"
 MAIN="$APP/main/java/com/d6/jarvis"
 TEST="$APP/test/java/com/d6/jarvis"
+# Repo root: the contract tests read <repo>/contracts/*.json, and the end-to-end test starts
+# pixel-edge-server/pixel-agent-v2/server.py (needs python3; skipped when it's missing).
+REPO="$(cd "$APP/../../.." && pwd)"
 
 # Sources under unit test. Add a file here when a new test needs it; it must not import
 # android.* (other than android.util.Log), androidx.* or MediaPipe.
-SOURCES=(BackendRouter Backoff GatewayClient GatewayConfig GatewayHealthMonitor GatewayProtocol HealthReport ModelSlot NetworkSnapshot PowerGuard ReconnectLoop RequestGuard ServiceLifecycle TelegramAccess)
+SOURCES=(BackendRouter Backoff GatewayClient GatewayConfig GatewayHealthMonitor GatewayProtocol HealthReport HttpApiServer LocalModel ModelSlot NetworkSnapshot PowerGuard ReconnectLoop RequestGuard ServiceLifecycle TelegramAccess)
 
 M=https://repo1.maven.org/maven2
 JARS=(
@@ -29,6 +32,7 @@ JARS=(
   "org/jetbrains/kotlinx/kotlinx-coroutines-core-jvm/1.7.3/kotlinx-coroutines-core-jvm-1.7.3.jar"
   "org/jetbrains/kotlinx/kotlinx-coroutines-test-jvm/1.7.3/kotlinx-coroutines-test-jvm-1.7.3.jar"
   "org/json/json/20240303/json-20240303.jar"
+  "org/nanohttpd/nanohttpd/2.3.1/nanohttpd-2.3.1.jar"
 )
 
 mkdir -p "$CACHE/jars"
@@ -74,7 +78,12 @@ for s in "${SOURCES[@]}"; do SRC+=("$MAIN/$s.kt"); done
 [ -d "$WORK/out/com" ] || { echo "compile failed" >&2; exit 1; }
 
 CLASSES=()
-for t in "$TEST"/*.kt; do CLASSES+=("com.d6.jarvis.$(basename "$t" .kt)"); done
-java -cp "$WORK/out:$CP:$KOTLINC/lib/kotlin-stdlib.jar" org.junit.runner.JUnitCore "${CLASSES[@]}" 2>&1 \
+for t in "$TEST"/*Test.kt; do CLASSES+=("com.d6.jarvis.$(basename "$t" .kt)"); done
+# JVM_TESTS="PowerGuardTest ModelSlotTest" runs just those classes.
+if [ -n "${JVM_TESTS:-}" ]; then
+  CLASSES=()
+  for c in $JVM_TESTS; do CLASSES+=("com.d6.jarvis.$c"); done
+fi
+java -Djarvis.repoRoot="$REPO" -cp "$WORK/out:$CP:$KOTLINC/lib/kotlin-stdlib.jar" org.junit.runner.JUnitCore "${CLASSES[@]}" 2>&1 \
   | grep -vE '^[VDIWE]/'
 exit "${PIPESTATUS[0]}"
