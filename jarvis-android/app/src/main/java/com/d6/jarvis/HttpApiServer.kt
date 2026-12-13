@@ -18,7 +18,12 @@ import java.io.IOException
  *   POST /load-model                Trigger model load (no Telegram). Returns 202 while loading.
  *
  * When the thermal/battery guard refuses local work, /infer, /v1/chat/completions and
- * /load-model answer 503 with a `Retry-After` header (seconds).
+ * /load-model answer 503 with a `Retry-After` header (seconds). When the model is busy with
+ * another reply for longer than [LlmEngine.QUEUE_TIMEOUT_MS]: 503 + `Retry-After`; when a reply
+ * takes longer than [LlmEngine.GENERATION_TIMEOUT_MS]: 504.
+ *
+ * Every request first passes [RequestGuard] (loopback Host, no cross-site / cross-origin
+ * browser requests, JSON bodies only, 1 MiB body cap).
  *
  * Binds to loopback by default: the API is unauthenticated, and every documented
  * client (the Termux gateway, `adb forward`, `ssh -L`) connects via 127.0.0.1.
@@ -39,6 +44,18 @@ class HttpApiServer(
         private const val TAG = "HttpApiServer"
         private val JSON_TYPE = "application/json"
         const val DEFAULT_HOST = "127.0.0.1"
+
+        /** NanoHTTPD's Status enum has no 504. */
+        private val GATEWAY_TIMEOUT = object : Response.IStatus {
+            override fun getDescription() = "504 Gateway Timeout"
+            override fun getRequestStatus() = 504
+        }
+
+        private fun statusOf(code: Int): Response.IStatus =
+            Response.Status.lookup(code) ?: object : Response.IStatus {
+                override fun getDescription() = "$code Error"
+                override fun getRequestStatus() = code
+            }
     }
 
     override fun serve(session: IHTTPSession): Response {
@@ -47,6 +64,15 @@ class HttpApiServer(
         val method = session.method
 
         Log.d(TAG, "$method $path (raw: $rawUri)")
+
+        val readsBody = method == Method.POST && (path == "/infer" || path == "/v1/chat/completions")
+        RequestGuard.check(method.name, session.headers, readsBody)?.let { rejection ->
+            Log.w(TAG, "refused $method $path: ${rejection.message}")
+            return newFixedLengthResponse(
+                statusOf(rejection.status), JSON_TYPE,
+                JSONObject().put("error", rejection.message).toString()
+            )
+        }
 
         return when {
             method == Method.GET && (path == "/health" || path == "/status") -> handleHealth()
@@ -94,6 +120,17 @@ class HttpApiServer(
                 }.toString()
             )
         }
+        if (llmEngine.isLoading) {
+            return newFixedLengthResponse(
+                Response.Status.ACCEPTED, JSON_TYPE,
+                JSONObject().apply {
+                    put("ok", true)
+                    put("ready", false)
+                    put("loading", true)
+                    put("message", "Model load already in progress")
+                }.toString()
+            )
+        }
         if (localBlocked?.invoke() == true) {
             return guardRefused(PowerGuard.Admission(false, 60_000L, "Model load paused by the thermal/battery guard"))
         }
@@ -127,13 +164,7 @@ class HttpApiServer(
         if (!llmEngine.isReady) return serviceUnavailable("Model not loaded")
         refusal()?.let { return it }
 
-        return try {
-            val text = runBlocking { llmEngine.generate(prompt) }
-            jsonResponse(JSONObject().put("text", text))
-        } catch (e: Exception) {
-            Log.e(TAG, "Inference error", e)
-            errorResponse("Inference failed: ${e.message}")
-        }
+        return generateOr(prompt) { text -> jsonResponse(JSONObject().put("text", text)) }
     }
 
     // ------------------------------------------------------------------
@@ -163,14 +194,7 @@ class HttpApiServer(
         val prompt = llmEngine.buildChatPrompt(messages)
         refusal()?.let { return it }
 
-        return try {
-            val text = runBlocking { llmEngine.generate(prompt) }
-            val responseBody = buildOpenAIResponse(text)
-            jsonResponse(responseBody)
-        } catch (e: Exception) {
-            Log.e(TAG, "Chat completion error", e)
-            errorResponse("Inference failed: ${e.message}")
-        }
+        return generateOr(prompt) { text -> jsonResponse(buildOpenAIResponse(text)) }
     }
 
     // ------------------------------------------------------------------
@@ -201,9 +225,29 @@ class HttpApiServer(
         }
     }
 
+    /** Runs one local generation and maps busy / timeout / failure to HTTP. */
+    private fun generateOr(prompt: String, ok: (String) -> Response): Response = try {
+        ok(runBlocking { llmEngine.generate(prompt) })
+    } catch (e: ModelBusyException) {
+        Log.w(TAG, "Model busy: ${e.message}")
+        serviceUnavailable(e.message ?: "Model busy").apply {
+            addHeader("Retry-After", PowerGuard.retryAfterSeconds(e.retryAfterMs).toString())
+        }
+    } catch (e: ModelTimeoutException) {
+        Log.w(TAG, "Generation timed out: ${e.message}")
+        newFixedLengthResponse(GATEWAY_TIMEOUT, JSON_TYPE, JSONObject().put("error", e.message).toString())
+    } catch (e: ModelNotLoadedException) {
+        serviceUnavailable("Model not loaded")
+    } catch (e: Exception) {
+        Log.e(TAG, "Inference error", e)
+        errorResponse("Inference failed: ${e.message}")
+    }
+
     private fun readBody(session: IHTTPSession): String? {
         return try {
             val contentLength = session.headers["content-length"]?.toIntOrNull() ?: return null
+            // RequestGuard already refused anything larger; never allocate an attacker's size.
+            if (contentLength < 0 || contentLength > RequestGuard.MAX_BODY_BYTES) return null
             val buf = ByteArray(contentLength)
             var read = 0
             while (read < contentLength) {

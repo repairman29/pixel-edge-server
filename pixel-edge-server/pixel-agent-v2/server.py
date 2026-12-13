@@ -66,7 +66,8 @@ Reliability
 Env: PORT, BIND_HOST, REFLEXIVE_URL, GATEWAY_TOKEN, GATEWAY_TOKEN_FILE, GATEWAY_ALLOWED_HOSTS,
      GATEWAY_ALLOWED_ORIGINS, GATEWAY_MAX_BODY, GATEWAY_TIMEOUT, INBOUND_SYNC_URL, CAMERA_DIRS,
      SMS_MAX_LEN, SMS_RATE_PER_MIN, GATEWAY_WAKELOCK (default 1), EDGE_THROTTLE_TEMP_C,
-     EDGE_BLOCK_TEMP_C, EDGE_RESUME_TEMP_C, EDGE_LOW_BATTERY_PCT, EDGE_RESUME_BATTERY_PCT.
+     EDGE_BLOCK_TEMP_C, EDGE_RESUME_TEMP_C, EDGE_LOW_BATTERY_PCT, EDGE_RESUME_BATTERY_PCT,
+     REFLEXIVE_TIMEOUT (seconds, default 15).
 """
 
 import hmac
@@ -93,6 +94,19 @@ SMS_MAX_LEN = int(os.environ.get("SMS_MAX_LEN", "1600"))
 SMS_RATE_PER_MIN = int(os.environ.get("SMS_RATE_PER_MIN", "10"))
 # Per-connection socket timeout (seconds). Applies to reading the request line, headers, body.
 REQUEST_TIMEOUT = float(os.environ.get("GATEWAY_TIMEOUT", "30"))
+
+
+def _positive_float_env(name, default):
+    try:
+        value = float(os.environ.get(name, default))
+    except ValueError:
+        return float(default)
+    return value if value > 0 else float(default)
+
+
+# How long /chat waits for the reflexive model. Jarvis itself gives up after 120 s (504) and
+# answers 503 + Retry-After when busy or too hot; past this the gateway uses the rule-based reply.
+REFLEXIVE_TIMEOUT = _positive_float_env("REFLEXIVE_TIMEOUT", 15)
 START_TIME = time.time()
 
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
@@ -138,11 +152,17 @@ def gateway_token():
 
 
 def token_matches(header_value, token):
-    """Constant-time check of an Authorization header against the token."""
+    """Constant-time check of an Authorization header against the token.
+
+    The scheme is case-insensitive (RFC 7235: "bearer x" and "Bearer x" are the same); some
+    clients lower-case it and were refused before.
+    """
     if not token:
         return False
-    auth = header_value or ""
-    supplied = auth[7:].strip() if auth.startswith("Bearer ") else ""
+    parts = (header_value or "").strip().split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return False
+    supplied = parts[1].strip()
     return bool(supplied) and hmac.compare_digest(supplied.encode("utf-8"), token.encode("utf-8"))
 
 
@@ -471,7 +491,7 @@ def query_reflexive_model(prompt):
             "max_tokens": 512,
         }).encode("utf-8")
         req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with urllib.request.urlopen(req, timeout=REFLEXIVE_TIMEOUT) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         REFLEXIVE_BREAKER.success()
         choices = data.get("choices", []) if isinstance(data, dict) else []

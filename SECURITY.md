@@ -110,7 +110,11 @@ do:
    chmod 600 ~/.config/pixel-gateway/token
    ```
 
-   Every route except `GET /` and `GET /health` then needs `Authorization: Bearer <token>`.
+   Every route except `GET /` and `GET /health` then needs `Authorization: Bearer <token>`
+   (the scheme is case-insensitive). Both gateways read the same token: the Python gateway
+   (`server.py`, :18790) and the Rust gateway (`src/main.rs`, :18789) check `GATEWAY_TOKEN`,
+   then this file, re-read per request so rotating it needs no restart. In the Jarvis app,
+   paste it into GATEWAY TOKEN.
 2. **Bind the narrowest address**, such as the phone's Tailscale IP, rather than `0.0.0.0`.
    A specific bound host is added to the allowed `Host` values automatically. List any other
    names in `GATEWAY_ALLOWED_HOSTS`.
@@ -128,11 +132,16 @@ LAN-exposed until they are fixed:
 
 | Location | Binding | Risk |
 | --- | --- | --- |
-| `jarvis-android/.../HttpApiServer.kt` | NanoHTTPD on `0.0.0.0:9090`, no auth | Anyone on the LAN can run inference or trigger `/load-model` |
 | `pixel-jarvis-autoboot.sh` | writes `gateway.bind = "lan"` into `~/.clawdbot/clawdbot.json` and exports `BIND_LAN=1` | OpenClaw/clawdbot gateway on `:18789` is reachable from the LAN |
 | `setup-resilient-jarvy.sh`, `jarvy-health-check.sh`, `start-chroot-master.sh` | `--bind lan` on `:18790` | Same |
 | `start-gateway-debug.sh`, `start-gateway-native.sh`, `fix-gateway.sh`, `debug-gateway.sh`, `emergency-fix.sh` | `BIND_LAN=1` | Same |
 | `TERMUX_OPENCLAW_INSTALL.md` | `--bind 0.0.0.0` | Same |
+
+The Jarvis app's local API (`HttpApiServer`, :9090) binds `127.0.0.1` and has no token: only
+on-device clients (the gateways, `adb forward`) are expected. It refuses browser traffic instead:
+a non-loopback `Host` (DNS rebinding), `Sec-Fetch-Site: cross-site`/`same-site` (so an
+`<img src=…/load-model>` on a web page can't start a model load), a foreign `Origin`,
+non-JSON request bodies, and bodies over 1 MiB.
 
 `MAKE_IT_WORK.md` and `OPENCLAW_SETUP.md` already use `--bind 127.0.0.1`; follow those. Until the
 remaining ones are changed, run the phone only on a network you trust, and use a firewall or
