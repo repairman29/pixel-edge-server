@@ -3,11 +3,16 @@ package com.d6.jarvis
 import android.util.Log
 import fi.iki.elonen.NanoHTTPD
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
+import java.io.InputStream
+import java.net.Socket
 
 /**
  * HTTP server that exposes the LLM via:
@@ -46,10 +51,34 @@ class HttpApiServer(
     /** Caps concurrent connections; NanoHTTPD's default starts an unbounded thread per connection. */
     val connections = BoundedAsyncRunner(maxConnections).also { setAsyncRunner(it) }
 
+    /** The client socket of the request this thread is serving (NanoHTTPD's session hides it). */
+    private val currentClient = ThreadLocal<ClientWatch?>()
+
+    /** Remembers each connection's socket on its request thread, so a request can notice its
+     *  client hanging up while it waits on the model (see [generateOr]). */
+    private inner class WatchedClientHandler(input: InputStream, private val socket: Socket) :
+        ClientHandler(input, socket) {
+        override fun run() {
+            currentClient.set(ClientWatch(socket))
+            try {
+                super.run()
+            } finally {
+                currentClient.remove()
+            }
+        }
+    }
+
+    override fun createClientHandler(finalAccept: Socket, inputStream: InputStream): ClientHandler =
+        WatchedClientHandler(inputStream, finalAccept)
+
     companion object {
         private const val TAG = "HttpApiServer"
         private val JSON_TYPE = "application/json"
         const val DEFAULT_HOST = "127.0.0.1"
+        /** How often a request waiting on the model checks that its client is still there. */
+        const val CLIENT_POLL_MS = 100L
+        /** nginx's "client closed request"; only ever written to a socket that is already gone. */
+        private const val CLIENT_CLOSED = 499
 
         /** NanoHTTPD's Status enum has no 504. */
         private val GATEWAY_TIMEOUT = object : Response.IStatus {
@@ -239,24 +268,72 @@ class HttpApiServer(
      * never ran (busy, not loaded, failed), the guard admission is refunded. A timeout is not
      * refunded: the generation did run and keeps running.
      */
-    private fun generateOr(prompt: String, admission: PowerGuard.Admission?, ok: (String) -> Response): Response = try {
-        ok(runBlocking { llmEngine.generate(prompt) })
-    } catch (e: ModelBusyException) {
+    private fun generateOr(prompt: String, admission: PowerGuard.Admission?, ok: (String) -> Response): Response {
+        val watch = currentClient.get()
+        return try {
+            ok(runBlocking { generateWhileConnected(prompt, watch) })
+        } catch (e: ClientGoneException) {
+            // Nobody to answer. A queued turn was given up (no generation for a client that
+            // left); a generation already running finishes inside the model slot, which keeps
+            // the model until it ends. This thread and its connection slot are free now.
+            Log.w(TAG, "client hung up while waiting for the model")
+            newFixedLengthResponse(statusOf(CLIENT_CLOSED), JSON_TYPE, """{"error":"client disconnected"}""")
+                .apply { closeConnection(true) }
+        } catch (e: Exception) {
+            mapFailure(e, admission)
+        }.apply { if (watch?.consumedInput == true) closeConnection(true) }
+    }
+
+    /**
+     * [LocalModel.generate], cancelled as soon as the client hangs up. Without this a client that
+     * left kept its request thread (one of the [BoundedAsyncRunner] slots) for the whole queue
+     * wait plus generation, and a request still queued went on to run a full generation for
+     * nobody. That happened routinely: server.py gives up on Jarvis after REFLEXIVE_TIMEOUT
+     * (15 s) while a request may queue here for 30 s.
+     */
+    private suspend fun generateWhileConnected(prompt: String, watch: ClientWatch?): String = coroutineScope {
+        val generation = async { llmEngine.generate(prompt) }
+        if (watch != null) {
+            val watcher = launch {
+                while (true) {
+                    delay(CLIENT_POLL_MS)
+                    if (watch.isGone()) {
+                        generation.cancel(ClientGoneException())
+                        break
+                    }
+                }
+            }
+            generation.invokeOnCompletion { watcher.cancel() }
+        }
+        try {
+            generation.await()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            if (watch?.gone == true) throw ClientGoneException()
+            throw e
+        }
+    }
+
+    private fun mapFailure(e: Exception, admission: PowerGuard.Admission?): Response = when (e) {
+        is ModelBusyException -> {
         refund(admission)
         Log.w(TAG, "Model busy: ${e.message}")
         serviceUnavailable(e.message ?: "Model busy").apply {
             addHeader("Retry-After", PowerGuard.retryAfterSeconds(e.retryAfterMs).toString())
         }
-    } catch (e: ModelTimeoutException) {
-        Log.w(TAG, "Generation timed out: ${e.message}")
-        newFixedLengthResponse(GATEWAY_TIMEOUT, JSON_TYPE, JSONObject().put("error", e.message).toString())
-    } catch (e: ModelNotLoadedException) {
-        refund(admission)
-        serviceUnavailable("Model not loaded")
-    } catch (e: Exception) {
-        refund(admission)
-        Log.e(TAG, "Inference error", e)
-        errorResponse("Inference failed: ${e.message}")
+    }
+        is ModelTimeoutException -> {
+            Log.w(TAG, "Generation timed out: ${e.message}")
+            newFixedLengthResponse(GATEWAY_TIMEOUT, JSON_TYPE, JSONObject().put("error", e.message).toString())
+        }
+        is ModelNotLoadedException -> {
+            refund(admission)
+            serviceUnavailable("Model not loaded")
+        }
+        else -> {
+            refund(admission)
+            Log.e(TAG, "Inference error", e)
+            errorResponse("Inference failed: ${e.message}")
+        }
     }
 
     private fun refund(admission: PowerGuard.Admission?) {

@@ -56,6 +56,8 @@ gateways do this. Any other `stream` value is a 400, and errors stay plain JSON.
 - **BIND_HOST** (or `--bind <host>`), listen address, default `127.0.0.1`. Set `0.0.0.0` only on purpose: it exposes `/chat` on Wi-Fi / cellular / Tailscale, so any non-loopback bind refuses to start (exit 2) unless a bearer token is set, and prints a warning when it does start.
 - **GATEWAY_TOKEN** / **GATEWAY_TOKEN_FILE** (default `~/.config/pixel-gateway/token`), bearer token, the same one `server.py` uses. When set, `/chat` needs `Authorization: Bearer <token>`; `GET /` and `GET /health` stay open. Without one, any app on the phone can use `/chat`, and the gateway prints a note at startup.
 - **GATEWAY_MAX_BODY**, request body cap in bytes (default 1 MiB, same as `server.py`); larger bodies get 413. An invalid or zero value keeps the default.
+- **GATEWAY_MAX_CONNECTIONS** (default 32), connections served at once (both gateways); one over the cap is closed on accept. An invalid or zero value keeps the default.
+- **GATEWAY_TIMEOUT** (default 30 s, both gateways), how long a client gets to send a request's headers and body, and how long an idle kept-alive connection stays open. A body that does not arrive in time gets 408 (Rust); `server.py` drops the connection.
 - **REFLEXIVE_TIMEOUT_SECS** (default 60) and **HF_TIMEOUT_SECS** (default 30), how long `/chat` waits for Jarvis and then for the optional Hugging Face fallback (`HF_TOKEN`). Jarvis's own errors (model not loaded, busy, thermal guard, its 120 s generation timeout) come back as readable `[Error: …]` replies.
 - **GATEWAY_ALLOWED_HOSTS** / **GATEWAY_ALLOWED_ORIGINS**, comma-separated extras. The Rust gateway sends no CORS headers and answers 403 unless the `Host` header is `127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>` or the bound address (DNS-rebinding guard), and unless any `Origin` header is same-origin. Add a host here if you reach it by name (e.g. a Tailscale MagicDNS name with `BIND_HOST` set).
 
@@ -74,10 +76,18 @@ Both gateways answer errors as JSON `{"status": "error", "error": "..."}`. Find 
 | `415` | Missing `Content-Type: application/json` | Add the header (`curl -H "Content-Type: application/json"`). |
 | `400 invalid json` | Malformed JSON, a non-object body, NaN/Infinity, or a wrong field type (e.g. `"message": 5`) | Check the body with `python3 -m json.tool`. `/chat` takes `{"message": "<text>"}`. |
 | `413` | Body over `GATEWAY_MAX_BODY` (default 1 MiB), checked against `Content-Length` before reading | Send less, or raise `GATEWAY_MAX_BODY` on the phone. |
+| `408` (Rust) | The body did not arrive within `GATEWAY_TIMEOUT` (slow or dropped link) | Retry; on a very slow link raise `GATEWAY_TIMEOUT`. |
+| Connection closed at once, no reply | Over `GATEWAY_MAX_CONNECTIONS` (default 32) open connections | Close idle connections or raise the cap. Refusals are not logged. |
+| Log line `client hung up while Jarvis was working` (`server.py`) | The caller gave up before Jarvis answered | Expected. The call to Jarvis was aborted at once (Jarvis stops generating) and the breaker is not tripped. If it is frequent, raise the caller's timeout. |
 | `411` (`server.py` only) | Chunked body without `Content-Length` | Send a normal body; `curl -d` does. |
 | `502` on `/v1/chat/completions` | Neither Jarvis nor the HF fallback answered | The app falls back to its local model. Check that Jarvis is up: `curl -s http://127.0.0.1:9090/health`. |
 
 Auth is checked before the body: a request without a valid token gets 401, never 400 or 413.
+
+A client that hangs up mid-request frees everything on the way down: the Rust gateway drops the
+handler and its call to Jarvis, `server.py` aborts its call to Jarvis within about 0.1 s, and
+Jarvis cancels a generation (or a queued request) whose client is gone, so its one model slot is
+free for the next caller.
 
 ## 503 / Jarvis crashes
 
@@ -114,6 +124,8 @@ docstring. Short version:
   `mkdir -p ~/.config/pixel-gateway && head -c 32 /dev/urandom | base64 > ~/.config/pixel-gateway/token && chmod 600 ~/.config/pixel-gateway/token`. No restart needed: the file is re-read on every request.
 - Every connection has a socket timeout (`GATEWAY_TIMEOUT`, default 30 s), so a client that stalls
   mid-request cannot hold a thread forever; a body shorter than its `Content-Length` is a 400.
+  At most `GATEWAY_MAX_CONNECTIONS` (default 32) handler threads run at once. A write to a
+  client that already hung up logs one line instead of a traceback.
   `BIND_HOST=::1` (IPv6 loopback) works.
 - Camera output is confined to `CAMERA_DIRS` (default `/sdcard`), `.jpg`/`.jpeg` names only.
 - `/inbound/sync` posts only to `INBOUND_SYNC_URL` (default `http://127.0.0.1:8795/incoming`).
