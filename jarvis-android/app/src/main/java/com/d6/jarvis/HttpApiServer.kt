@@ -37,8 +37,14 @@ class HttpApiServer(
     /** Thermal/battery guard (see [PowerGuard]): asked before each local generation. */
     private val admitLocal: (() -> PowerGuard.Admission)? = null,
     /** True while the guard blocks local inference (no model load, `local_available` false). */
-    private val localBlocked: (() -> Boolean)? = null
+    private val localBlocked: (() -> Boolean)? = null,
+    /** Gives an admission back when its generation never ran (busy, not loaded, failed early). */
+    private val refundLocal: ((PowerGuard.Admission) -> Unit)? = null,
+    maxConnections: Int = BoundedAsyncRunner.DEFAULT_MAX_CONNECTIONS
 ) : NanoHTTPD(host, port) {
+
+    /** Caps concurrent connections; NanoHTTPD's default starts an unbounded thread per connection. */
+    val connections = BoundedAsyncRunner(maxConnections).also { setAsyncRunner(it) }
 
     companion object {
         private const val TAG = "HttpApiServer"
@@ -159,14 +165,16 @@ class HttpApiServer(
 
     private fun handleInfer(session: IHTTPSession): Response {
         val body = readBody(session) ?: return badRequest("Could not read body")
-        val json = tryParseJson(body) ?: return badRequest("Invalid JSON")
-        val prompt = json.optString("prompt", "").trim()
-
-        if (prompt.isEmpty()) return badRequest("Missing 'prompt'")
+        val prompt = try {
+            ChatRequest.prompt(ChatRequest.parseObject(body))
+        } catch (e: ChatRequest.Invalid) {
+            return invalid(e)
+        }
         if (!llmEngine.isReady) return serviceUnavailable("Model not loaded")
-        refusal()?.let { return it }
+        val admission = admit()
+        if (admission != null && !admission.allowed) return guardRefused(admission)
 
-        return generateOr(prompt) { text -> jsonResponse(JSONObject().put("text", text)) }
+        return generateOr(prompt, admission) { text -> jsonResponse(JSONObject().put("text", text)) }
     }
 
     // ------------------------------------------------------------------
@@ -175,28 +183,27 @@ class HttpApiServer(
 
     private fun handleChatCompletions(session: IHTTPSession): Response {
         val body = readBody(session) ?: return badRequest("Could not read body")
-        val json = tryParseJson(body) ?: return badRequest("Invalid JSON")
+        val json = try {
+            ChatRequest.parseObject(body)
+        } catch (e: ChatRequest.Invalid) {
+            return invalid(e)
+        }
 
         if (!llmEngine.isReady) return serviceUnavailable("Model not loaded")
 
-        // Parse messages array
-        val messagesArray = json.optJSONArray("messages")
-            ?: return badRequest("Missing 'messages'")
-
-        val messages = mutableListOf<Pair<String, String>>()
-        for (i in 0 until messagesArray.length()) {
-            val msg = messagesArray.getJSONObject(i)
-            val role = msg.optString("role", "user")
-            val content = msg.optString("content", "")
-            messages.add(Pair(role, content))
+        // Every entry is checked: a non-object entry used to throw out of serve(), and NanoHTTPD
+        // then dropped the connection without any response.
+        val messages = try {
+            ChatRequest.messages(json)
+        } catch (e: ChatRequest.Invalid) {
+            return invalid(e)
         }
 
-        if (messages.isEmpty()) return badRequest("Empty messages")
-
         val prompt = llmEngine.buildChatPrompt(messages)
-        refusal()?.let { return it }
+        val admission = admit()
+        if (admission != null && !admission.allowed) return guardRefused(admission)
 
-        return generateOr(prompt) { text -> jsonResponse(buildOpenAIResponse(text)) }
+        return generateOr(prompt, admission) { text -> jsonResponse(buildOpenAIResponse(text)) }
     }
 
     // ------------------------------------------------------------------
@@ -227,10 +234,15 @@ class HttpApiServer(
         }
     }
 
-    /** Runs one local generation and maps busy / timeout / failure to HTTP. */
-    private fun generateOr(prompt: String, ok: (String) -> Response): Response = try {
+    /**
+     * Runs one local generation and maps busy / timeout / failure to HTTP. When the generation
+     * never ran (busy, not loaded, failed), the guard admission is refunded. A timeout is not
+     * refunded: the generation did run and keeps running.
+     */
+    private fun generateOr(prompt: String, admission: PowerGuard.Admission?, ok: (String) -> Response): Response = try {
         ok(runBlocking { llmEngine.generate(prompt) })
     } catch (e: ModelBusyException) {
+        refund(admission)
         Log.w(TAG, "Model busy: ${e.message}")
         serviceUnavailable(e.message ?: "Model busy").apply {
             addHeader("Retry-After", PowerGuard.retryAfterSeconds(e.retryAfterMs).toString())
@@ -239,11 +251,26 @@ class HttpApiServer(
         Log.w(TAG, "Generation timed out: ${e.message}")
         newFixedLengthResponse(GATEWAY_TIMEOUT, JSON_TYPE, JSONObject().put("error", e.message).toString())
     } catch (e: ModelNotLoadedException) {
+        refund(admission)
         serviceUnavailable("Model not loaded")
     } catch (e: Exception) {
+        refund(admission)
         Log.e(TAG, "Inference error", e)
         errorResponse("Inference failed: ${e.message}")
     }
+
+    private fun refund(admission: PowerGuard.Admission?) {
+        if (admission != null && admission.allowed) {
+            try {
+                refundLocal?.invoke(admission)
+            } catch (e: Exception) {
+                Log.w(TAG, "refund failed: ${e.message}")
+            }
+        }
+    }
+
+    private fun invalid(e: ChatRequest.Invalid): Response =
+        newFixedLengthResponse(statusOf(e.status), JSON_TYPE, JSONObject().put("error", e.message).toString())
 
     private fun readBody(session: IHTTPSession): String? {
         return try {
@@ -264,12 +291,6 @@ class HttpApiServer(
         }
     }
 
-    private fun tryParseJson(s: String): JSONObject? = try {
-        JSONObject(s)
-    } catch (e: Exception) {
-        null
-    }
-
     private fun jsonResponse(body: JSONObject): Response =
         newFixedLengthResponse(Response.Status.OK, JSON_TYPE, body.toString())
 
@@ -285,11 +306,8 @@ class HttpApiServer(
             JSONObject().put("error", msg).toString()
         )
 
-    /** Asks the guard for a local generation slot; returns the 503 to send when refused. */
-    private fun refusal(): Response? {
-        val admission = admitLocal?.invoke() ?: return null
-        return if (admission.allowed) null else guardRefused(admission)
-    }
+    /** Asks the guard for a local generation slot (null when no guard is wired). */
+    private fun admit(): PowerGuard.Admission? = admitLocal?.invoke()
 
     private fun guardRefused(a: PowerGuard.Admission): Response =
         newFixedLengthResponse(

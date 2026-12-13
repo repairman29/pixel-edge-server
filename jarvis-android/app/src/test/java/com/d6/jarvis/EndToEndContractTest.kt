@@ -50,7 +50,7 @@ class EndToEndContractTest {
         tmp = Files.createTempDirectory("jarvis-e2e").toFile()
         // Short block Retry-After so recovery fits in a test; production default is 60 s.
         jarvis = JarvisUnderTest(guard = PowerGuard(PowerGuard.Limits(blockRetryAfterMs = 1_000)))
-        jarvis.model.reply = { prompt -> "JARVIS:" + prompt.substringAfter("<start_of_turn>user\n").substringBefore("<end_of_turn>").trim() }
+        jarvis.fake.reply = { prompt -> "JARVIS:" + prompt.substringAfter("<start_of_turn>user\n").substringBefore("<end_of_turn>").trim() }
 
         val server = File(Contracts.repoRoot, "pixel-edge-server/pixel-agent-v2/server.py")
         assertTrue("missing $server", server.isFile)
@@ -92,7 +92,7 @@ class EndToEndContractTest {
     fun `reply, thermal block, recovery, bad token and outage`() {
         // 1. Happy path: the app's question reaches the local model through the gateway.
         assertEquals(log(), "JARVIS:hello there", ask("hello there"))
-        assertEquals(1, jarvis.model.generations.get())
+        assertEquals(1, jarvis.fake.generations.get())
 
         // 2. The phone overheats. Jarvis refuses (503 + Retry-After); the gateway answers anyway
         //    from its rule-based fallback, and its breaker stops it calling Jarvis per request.
@@ -103,7 +103,7 @@ class EndToEndContractTest {
             assertTrue(reply, reply.contains("acknowledged"))
             assertFalse(reply, reply.startsWith("JARVIS:"))
         }
-        assertEquals(1, jarvis.model.generations.get())
+        assertEquals(1, jarvis.fake.generations.get())
         val hotHits = jarvis.admissions.get() - hits
         assertTrue("gateway called Jarvis $hotHits times while its breaker was open", hotHits in 1..2)
 

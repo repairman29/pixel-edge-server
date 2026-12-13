@@ -27,6 +27,8 @@
 //! Jarvis app's GatewayClient speaks; before it existed, the app pointed at this gateway passed
 //! its health check and then got 404 for every message). When Jarvis and the optional Hugging
 //! Face fallback both fail, /v1/chat/completions answers 502 so the app uses its local model.
+//! `"stream": true` answers as server-sent events (the whole reply in one chunk, then [DONE]);
+//! errors stay plain JSON.
 //!
 //! Timeouts: REFLEXIVE_TIMEOUT_SECS (default 60) for Jarvis, HF_TIMEOUT_SECS (default 30) for
 //! the Hugging Face fallback, so a hung backend costs at most their sum per request.
@@ -273,6 +275,53 @@ fn completion_body(model: &str, reply: &str, created: u64) -> serde_json::Value 
     })
 }
 
+/// OpenAI's `"stream"`: true / false, null or absent = false; anything else is an error.
+fn stream_requested(body: &serde_json::Value) -> Result<bool, &'static str> {
+    match body.get("stream") {
+        None | Some(serde_json::Value::Null) => Ok(false),
+        Some(serde_json::Value::Bool(b)) => Ok(*b),
+        Some(_) => Err("'stream' must be true or false"),
+    }
+}
+
+/// `chat.completion.chunk` events for a reply that is already complete: role and the whole
+/// text in one delta, then an empty delta with finish_reason "stop" (contracts/gateway_chat.json).
+fn completion_chunks(model: &str, reply: &str, created: u64) -> Vec<serde_json::Value> {
+    let id = format!("chatcmpl-pixel-agent-v2-{}", created);
+    let chunk = |delta: serde_json::Value, finish: serde_json::Value| {
+        serde_json::json!({
+            "id": id, "object": "chat.completion.chunk", "created": created, "model": model,
+            "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }]
+        })
+    };
+    vec![
+        chunk(
+            serde_json::json!({ "role": "assistant", "content": reply }),
+            serde_json::Value::Null,
+        ),
+        chunk(serde_json::json!({}), serde_json::json!("stop")),
+    ]
+}
+
+/// Server-sent events: `data: <json>` per event, then `data: [DONE]`.
+fn sse_response(events: &[serde_json::Value]) -> Response {
+    let mut body = String::new();
+    for e in events {
+        body.push_str("data: ");
+        body.push_str(&e.to_string());
+        body.push_str("\n\n");
+    }
+    body.push_str("data: [DONE]\n\n");
+    (
+        [
+            (header::CONTENT_TYPE, "text/event-stream"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
 /// OpenAI-compatible chat for the Jarvis app's GatewayClient (contracts/gateway_chat.json).
 /// Tools in the request are accepted and ignored: this gateway never asks for tool calls.
 async fn chat_completions(
@@ -282,6 +331,19 @@ async fn chat_completions(
     let Json(body) = match body {
         Ok(b) => b,
         Err(r) => return json_rejection(r),
+    };
+    // Checked before anything else, so a bad value never costs an upstream call.
+    let stream = match stream_requested(&body) {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": { "message": e, "type": "invalid_request_error" }
+                })),
+            )
+                .into_response()
+        }
     };
     let Some(prompt) = prompt_from_messages(&body) else {
         return (
@@ -304,6 +366,9 @@ async fn chat_completions(
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
+            if stream {
+                return sse_response(&completion_chunks(&model, &reply, created));
+            }
             Json(completion_body(&model, &reply, created)).into_response()
         }
         // 502: the gateway is up but has no backend; the app then falls back to its local model.
@@ -1336,6 +1401,252 @@ mod contract_tests {
         let body = completion_body("auto", "hi", 7);
         assert_eq!(body["choices"][0]["message"]["content"], "hi");
         assert_eq!(body["created"], 7);
+    }
+
+    // --- gateway_chat.json: auth failures and streaming -------------------------------------
+
+    fn reply_case() -> Value {
+        fixture(JARVIS_API)["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["consumer"] == "use_reply")
+            .unwrap()
+            .clone()
+    }
+
+    /// POST with an exact Authorization value (None = no header): status, headers, body text.
+    async fn post_raw(
+        addr: SocketAddr,
+        authorization: Option<&str>,
+        body: &Value,
+    ) -> (u16, reqwest::header::HeaderMap, String) {
+        let path = fixture(GATEWAY_CHAT)["chat"]["path"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let mut req = reqwest::Client::new()
+            .post(format!("http://{}{}", addr, path))
+            .json(body);
+        if let Some(a) = authorization {
+            req = req.header(header::AUTHORIZATION, a);
+        }
+        let res = req.send().await.unwrap();
+        let status = res.status().as_u16();
+        let headers = res.headers().clone();
+        (status, headers, res.text().await.unwrap())
+    }
+
+    fn with_stream(contract: &Value, value: Value) -> Value {
+        let mut body = contract["request"].clone();
+        body[contract["streaming"]["request_field"].as_str().unwrap()] = value;
+        body
+    }
+
+    #[tokio::test]
+    async fn auth_failures_are_401_json_with_challenge() {
+        let contract = fixture(GATEWAY_CHAT);
+        let auth = &contract["auth"];
+        let token = auth["valid_token"].as_str().unwrap();
+        let (jarvis, seen) = fake_jarvis(reply_case()).await;
+        let addr = gateway(Upstream::jarvis_only(&jarvis), token).await;
+        let challenge = auth["challenge_header"].as_str().unwrap();
+        for case in auth["failures"].as_array().unwrap() {
+            for stream in [false, true] {
+                let name = format!("{} stream={}", case["name"], stream);
+                let body = with_stream(&contract, Value::Bool(stream));
+                let (status, headers, text) =
+                    post_raw(addr, case["authorization"].as_str(), &body).await;
+                assert_eq!(
+                    status as u64,
+                    auth["unauthorized_status"].as_u64().unwrap(),
+                    "{}",
+                    name
+                );
+                let ch = headers
+                    .get(challenge)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                assert!(
+                    ch.starts_with(auth["challenge_scheme"].as_str().unwrap()),
+                    "{}: {:?}",
+                    name,
+                    ch
+                );
+                let ctype = headers[header::CONTENT_TYPE].to_str().unwrap();
+                assert!(ctype.starts_with("application/json"), "{}: {}", name, ctype);
+                let err: Value = serde_json::from_str(&text).unwrap();
+                assert!(
+                    err["error"]
+                        .as_str()
+                        .unwrap()
+                        .contains(auth["error_contains"].as_str().unwrap()),
+                    "{}: {}",
+                    name,
+                    text
+                );
+                assert!(!text.contains(token), "{}: token echoed", name);
+            }
+        }
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "a rejected request reached Jarvis"
+        );
+        for ok in auth["accepted"].as_array().unwrap() {
+            let (status, _, text) = post_raw(addr, ok.as_str(), &contract["request"]).await;
+            assert_eq!(status, 200, "{}: {}", ok, text);
+        }
+    }
+
+    /// `data: <json>` events and whether `data: [DONE]` ended the stream.
+    fn parse_sse(text: &str, terminator: &str) -> (Vec<Value>, bool) {
+        let mut events = Vec::new();
+        let mut done = false;
+        for block in text.split("\n\n").filter(|b| !b.is_empty()) {
+            let data = block
+                .strip_prefix("data: ")
+                .unwrap_or_else(|| panic!("not an SSE data line: {:?}", block));
+            assert!(!done, "event after the terminator");
+            if data == terminator {
+                done = true;
+            } else {
+                events.push(serde_json::from_str(data).unwrap());
+            }
+        }
+        (events, done)
+    }
+
+    #[tokio::test]
+    async fn stream_true_is_server_sent_events() {
+        let contract = fixture(GATEWAY_CHAT);
+        let st = &contract["streaming"];
+        let case = reply_case();
+        let (jarvis, _) = fake_jarvis(case.clone()).await;
+        let token = contract["auth"]["valid_token"].as_str().unwrap();
+        let addr = gateway(Upstream::jarvis_only(&jarvis), token).await;
+        let (status, headers, text) = post_raw(
+            addr,
+            Some(&format!("Bearer {}", token)),
+            &with_stream(&contract, Value::Bool(true)),
+        )
+        .await;
+        assert_eq!(status, 200, "{}", text);
+        let ctype = headers[header::CONTENT_TYPE].to_str().unwrap();
+        assert!(
+            ctype.starts_with(st["content_type"].as_str().unwrap()),
+            "{}",
+            ctype
+        );
+        let (events, done) = parse_sse(&text, st["terminator"].as_str().unwrap());
+        assert!(done && !events.is_empty(), "{}", text);
+        for e in &events {
+            assert_eq!(e["object"], st["chunk_object"]);
+            for p in st["required_chunk_paths"].as_array().unwrap() {
+                assert!(
+                    jpath(e, p.as_str().unwrap()).is_some(),
+                    "missing {} in {}",
+                    p,
+                    e
+                );
+            }
+            assert_eq!(
+                (&e["id"], &e["created"], &e["model"]),
+                (&events[0]["id"], &events[0]["created"], &events[0]["model"])
+            );
+        }
+        assert_eq!(
+            events[0]["choices"][0]["delta"]["role"],
+            st["first_delta_role"]
+        );
+        let content: String = events
+            .iter()
+            .filter_map(|e| e["choices"][0]["delta"]["content"].as_str())
+            .collect();
+        assert_eq!(Some(content.as_str()), case["state"]["reply"].as_str());
+        let last = events.last().unwrap();
+        assert_eq!(
+            last["choices"][0]["finish_reason"],
+            st["final_finish_reason"]
+        );
+        for e in &events[..events.len() - 1] {
+            assert!(e["choices"][0]["finish_reason"].is_null());
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_false_null_or_absent_is_plain_json_and_bad_values_are_400() {
+        let contract = fixture(GATEWAY_CHAT);
+        let st = &contract["streaming"];
+        let (jarvis, seen) = fake_jarvis(reply_case()).await;
+        let token = contract["auth"]["valid_token"].as_str().unwrap();
+        let addr = gateway(Upstream::jarvis_only(&jarvis), token).await;
+        let auth = format!("Bearer {}", token);
+
+        let mut plain: Vec<Value> = st["plain_values"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| with_stream(&contract, v.clone()))
+            .collect();
+        plain.push(contract["request"].clone()); // absent
+        for body in &plain {
+            let (status, headers, text) = post_raw(addr, Some(&auth), body).await;
+            assert_eq!(status, 200, "{}", text);
+            assert!(headers[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .starts_with("application/json"));
+            let v: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(v["object"], "chat.completion");
+        }
+        let calls_before = seen.lock().unwrap().len();
+        for bad in st["invalid_values"].as_array().unwrap() {
+            let (status, headers, text) =
+                post_raw(addr, Some(&auth), &with_stream(&contract, bad.clone())).await;
+            assert_eq!(
+                status as u64,
+                st["invalid_status"].as_u64().unwrap(),
+                "{}: {}",
+                bad,
+                text
+            );
+            assert!(headers[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .starts_with("application/json"));
+            assert!(text.contains("stream"), "{}", text);
+        }
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            calls_before,
+            "a bad stream value reached Jarvis"
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_request_with_no_upstream_is_a_plain_json_error() {
+        let contract = fixture(GATEWAY_CHAT);
+        let token = contract["auth"]["valid_token"].as_str().unwrap();
+        let addr = gateway(Upstream::jarvis_only("http://127.0.0.1:9"), token).await;
+        let (status, headers, text) = post_raw(
+            addr,
+            Some(&format!("Bearer {}", token)),
+            &with_stream(&contract, Value::Bool(true)),
+        )
+        .await;
+        let unavailable: Vec<u64> = contract["unavailable_statuses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap())
+            .collect();
+        assert!(unavailable.contains(&(status as u64)), "{}", status);
+        assert!(headers[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("application/json"));
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert!(v["error"]["message"].is_string(), "{}", text);
     }
 }
 

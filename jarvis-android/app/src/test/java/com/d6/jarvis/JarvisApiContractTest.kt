@@ -22,10 +22,10 @@ class JarvisApiContractTest {
         val state = case.getJSONObject("state")
         val jarvis = JarvisUnderTest()
         when (state.getString("model")) {
-            "not_loaded" -> jarvis.model.ready = false
-            "busy" -> jarvis.model.failure = ModelBusyException(state.getLong("retry_after_ms"))
-            "timeout" -> jarvis.model.failure = ModelTimeoutException(state.getLong("timeout_ms"))
-            "ready" -> state.optString("reply").takeIf { it.isNotEmpty() }?.let { r -> jarvis.model.reply = { r } }
+            "not_loaded" -> jarvis.fake.ready = false
+            "busy" -> jarvis.fake.failure = ModelBusyException(state.getLong("retry_after_ms"))
+            "timeout" -> jarvis.fake.failure = ModelTimeoutException(state.getLong("timeout_ms"))
+            "ready" -> state.optString("reply").takeIf { it.isNotEmpty() }?.let { r -> jarvis.fake.reply = { r } }
         }
         if (state.has("battery_temp_c")) jarvis.sensors.setTemp(state.getDouble("battery_temp_c"))
         if (state.optString("guard") == "throttle_cooldown") {
@@ -58,10 +58,10 @@ class JarvisApiContractTest {
                         expected.remove(k)
                         actual.remove(k)
                     }
-                    assertEquals(1, jarvis.model.generations.get())
+                    assertEquals(1, jarvis.fake.generations.get())
                 } else {
                     assertTrue("$name error text", actual.getString("error").contains(case.getString("error_contains")))
-                    assertEquals("$name generations", 0, jarvis.model.generations.get())
+                    assertEquals("$name generations", 0, jarvis.fake.generations.get())
                 }
                 assertTrue("$name body\nexpected $expected\nactual   $actual", expected.similar(actual))
             }
@@ -73,7 +73,7 @@ class JarvisApiContractTest {
         JarvisUnderTest().use { jarvis ->
             httpPost(jarvis.url + endpoint, request)
             assertEquals(1, jarvis.admissions.get())
-            jarvis.model.ready = false
+            jarvis.fake.ready = false
             httpPost(jarvis.url + endpoint, request)
             assertEquals(1, jarvis.admissions.get())
         }
@@ -93,7 +93,7 @@ class JarvisApiContractTest {
                 assertTrue(case.getString("name"), res.json.getString("error").contains(case.getString("error_contains")))
                 assertNull(res.headers["Retry-After"])
             }
-            assertEquals(0, jarvis.model.generations.get())
+            assertEquals(0, jarvis.fake.generations.get())
         }
     }
 }

@@ -15,7 +15,7 @@ package com.d6.jarvis
  *    POST, so both are refused. Non-browser clients (curl, the gateways, OkHttp) send neither.
  *  - **Simple POSTs:** a request body must be `application/json`, which a page can't send
  *    cross-origin without a CORS preflight (and no CORS headers are ever sent).
- *  - **Body size:** Content-Length is capped before anything is allocated.
+ *  - **Body size:** Content-Length is required (411) and capped before anything is allocated.
  *
  * Header names are lower-case (NanoHTTPD's map).
  */
@@ -71,13 +71,18 @@ object RequestGuard {
         if (method == "POST" && hasBody) {
             val length = headers["content-length"]?.trim()
             val declared = length?.toLongOrNull()
-            if (length != null && (declared == null || declared < 0)) {
+            if (length == null) {
+                // NanoHTTPD does not decode chunked bodies: without a length the body was read as
+                // nothing, and its bytes were then parsed as the next request on the connection.
+                return Rejection(411, "Content-Length required (chunked bodies are not supported)")
+            }
+            if (declared == null || declared < 0) {
                 return Rejection(400, "invalid Content-Length")
             }
-            if (declared != null && declared > MAX_BODY_BYTES) {
+            if (declared > MAX_BODY_BYTES) {
                 return Rejection(413, "body larger than $MAX_BODY_BYTES bytes")
             }
-            if (declared != null && declared > 0) {
+            if (declared > 0) {
                 val type = headers["content-type"]?.substringBefore(';')?.trim()?.lowercase()
                 if (type != "application/json") {
                     return Rejection(415, "Content-Type must be application/json")

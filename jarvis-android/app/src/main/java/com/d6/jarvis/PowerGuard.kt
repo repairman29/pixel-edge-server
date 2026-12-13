@@ -81,7 +81,17 @@ class PowerGuard(val limits: Limits = Limits()) {
         val allowsLocalInference: Boolean get() = level != Level.BLOCK
     }
 
-    data class Admission(val allowed: Boolean, val retryAfterMs: Long, val reason: String?)
+    /**
+     * [startedAtMs] / [previousStartMs]: the start this admission recorded and the one it
+     * replaced, so [refund] can undo it when no generation actually ran.
+     */
+    data class Admission(
+        val allowed: Boolean,
+        val retryAfterMs: Long,
+        val reason: String?,
+        val startedAtMs: Long? = null,
+        val previousStartMs: Long? = null
+    )
 
     private var hotLatched = false
     private var lowBatteryLatched = false
@@ -144,14 +154,29 @@ class PowerGuard(val limits: Limits = Limits()) {
                 if (wait > 0) {
                     Admission(false, wait, "Local inference throttled (${d.reasons.joinToString("; ")}); next slot in ${(wait + 999) / 1000}s")
                 } else {
-                    lastLocalStartMs = nowMs
-                    Admission(true, 0L, null)
+                    record(nowMs)
                 }
             }
-            Level.OK -> {
-                lastLocalStartMs = nowMs
-                Admission(true, 0L, null)
-            }
+            Level.OK -> record(nowMs)
+        }
+    }
+
+    private fun record(nowMs: Long): Admission {
+        val previous = lastLocalStartMs
+        lastLocalStartMs = nowMs
+        return Admission(true, 0L, null, startedAtMs = nowMs, previousStartMs = previous)
+    }
+
+    /**
+     * Gives back an allowed admission whose generation never started (the model was busy with
+     * another request, not loaded, or failed before running). Without this, under throttle a
+     * request refused as busy still used up the cooldown, and the next one was refused for
+     * another 20 s although nothing had run. A no-op once a later admission has been recorded.
+     */
+    @Synchronized
+    fun refund(a: Admission) {
+        if (a.allowed && a.startedAtMs != null && lastLocalStartMs == a.startedAtMs) {
+            lastLocalStartMs = a.previousStartMs
         }
     }
 

@@ -1,30 +1,161 @@
 {
   "description": "Gateway chat API as the Jarvis app's GatewayClient uses it (GET /health, POST /v1/chat/completions, bearer token). Consumer: jarvis-android (GatewayProtocol / GatewayClient tests and the live end-to-end test). Producers: pixel-agent-v2/server.py and pixel-agent-v2/src/main.rs.",
-  "health": {"method": "GET", "path": "/health", "status": 200, "public": true},
-  "chat": {"method": "POST", "path": "/v1/chat/completions"},
-  "auth": {"header": "Authorization", "scheme": "Bearer", "unauthorized_status": 401},
+  "health": {
+    "method": "GET",
+    "path": "/health",
+    "status": 200,
+    "public": true
+  },
+  "chat": {
+    "method": "POST",
+    "path": "/v1/chat/completions"
+  },
+  "auth": {
+    "header": "Authorization",
+    "scheme": "Bearer",
+    "unauthorized_status": 401,
+    "challenge_header": "WWW-Authenticate",
+    "challenge_scheme": "Bearer",
+    "error_contains": "unauthorized",
+    "valid_token": "contract-token",
+    "failures": [
+      {
+        "name": "missing",
+        "authorization": null
+      },
+      {
+        "name": "empty",
+        "authorization": ""
+      },
+      {
+        "name": "scheme_only",
+        "authorization": "Bearer"
+      },
+      {
+        "name": "blank_token",
+        "authorization": "Bearer    "
+      },
+      {
+        "name": "wrong_scheme",
+        "authorization": "Basic contract-token"
+      },
+      {
+        "name": "no_scheme",
+        "authorization": "contract-token"
+      },
+      {
+        "name": "wrong_token",
+        "authorization": "Bearer wrong-token"
+      },
+      {
+        "name": "token_prefix",
+        "authorization": "Bearer contract-tok"
+      },
+      {
+        "name": "token_extended",
+        "authorization": "Bearer contract-token-and-more"
+      },
+      {
+        "name": "token_case",
+        "authorization": "Bearer CONTRACT-TOKEN"
+      },
+      {
+        "name": "trailing_junk",
+        "authorization": "Bearer contract-token extra"
+      }
+    ],
+    "accepted": [
+      "Bearer contract-token",
+      "bearer contract-token",
+      "BEARER   contract-token  "
+    ]
+  },
   "request": {
     "model": "auto",
     "messages": [
-      {"role": "system", "content": "You are Jarvis."},
-      {"role": "user", "content": "ping"}
+      {
+        "role": "system",
+        "content": "You are Jarvis."
+      },
+      {
+        "role": "user",
+        "content": "ping"
+      }
     ],
     "max_tokens": 8192,
     "temperature": 0.7,
-    "tools": [{
-      "type": "function",
-      "function": {
-        "name": "shell",
-        "description": "Execute shell command",
-        "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "shell",
+          "description": "Execute shell command",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "command": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "command"
+            ]
+          }
+        }
       }
-    }],
+    ],
     "tool_choice": "auto"
   },
   "response": {
-    "required_paths": ["id", "object", "created", "model", "choices.0.index", "choices.0.message.role", "choices.0.message.content", "choices.0.finish_reason"],
-    "fixed": {"object": "chat.completion", "choices.0.index": 0, "choices.0.message.role": "assistant", "choices.0.finish_reason": "stop"},
+    "required_paths": [
+      "id",
+      "object",
+      "created",
+      "model",
+      "choices.0.index",
+      "choices.0.message.role",
+      "choices.0.message.content",
+      "choices.0.finish_reason"
+    ],
+    "fixed": {
+      "object": "chat.completion",
+      "choices.0.index": 0,
+      "choices.0.message.role": "assistant",
+      "choices.0.finish_reason": "stop"
+    },
     "content_type": "string"
   },
-  "unavailable_statuses": [502, 503, 504]
+  "unavailable_statuses": [
+    502,
+    503,
+    504
+  ],
+  "streaming": {
+    "description": "\"stream\": true answers with server-sent events: one chat.completion.chunk carrying the whole reply (the gateways do not stream tokens), a final chunk with finish_reason \"stop\", then data: [DONE]. \"stream\" false, null or absent is the plain JSON response. Any other value is a 400 JSON error. Auth failures and upstream errors are plain JSON with their usual status, never an event stream.",
+    "request_field": "stream",
+    "content_type": "text/event-stream",
+    "chunk_object": "chat.completion.chunk",
+    "required_chunk_paths": [
+      "id",
+      "object",
+      "created",
+      "model",
+      "choices.0.index",
+      "choices.0.delta"
+    ],
+    "first_delta_role": "assistant",
+    "final_finish_reason": "stop",
+    "terminator": "[DONE]",
+    "plain_values": [
+      false,
+      null
+    ],
+    "invalid_values": [
+      "yes",
+      1,
+      {},
+      []
+    ],
+    "invalid_status": 400
+  }
 }

@@ -8,7 +8,7 @@ side that breaks the other fails CI on the side that changed.
 | File | What it pins | Producer tests | Consumer tests |
 | --- | --- | --- | --- |
 | `jarvis_api.json` | Jarvis `POST /v1/chat/completions` on :9090: status, `Retry-After` and body for a reply, model not loaded, thermal block, throttle cooldown, busy, timeout, plus the request guard's refusals | `JarvisApiContractTest` (real `HttpApiServer`) | `test_contracts.py` (`server.py`), `contract_tests` in `src/main.rs` |
-| `gateway_chat.json` | Gateway `GET /health` and `POST /v1/chat/completions` as the app's `GatewayClient` calls them: request body, bearer auth, response fields, which statuses mean "gateway down" | `test_contracts.py`, `contract_tests` in `src/main.rs` | `GatewayChatContractTest` |
+| `gateway_chat.json` | Gateway `GET /health` and `POST /v1/chat/completions` as the app's `GatewayClient` calls them: request body, bearer auth (and 11 credential failures that must be a 401 JSON error with a `Bearer` challenge), response fields, `"stream": true` as server-sent events, which statuses mean "gateway down" | `test_contracts.py`, `contract_tests` in `src/main.rs` | `GatewayChatContractTest` |
 | `thermal_traces.json` | Thermal/battery guard levels: hand traces plus a 20,000-step random walk with a SHA-256 of the level sequence | `PowerGuardContractTest` (app `PowerGuard`) | `test_contracts.py` (gateway `EdgeGuard`) |
 
 Live end-to-end (android-unit CI job): `EndToEndContractTest` runs `GatewayClient` →

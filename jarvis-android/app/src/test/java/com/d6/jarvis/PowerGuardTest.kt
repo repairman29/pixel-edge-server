@@ -124,4 +124,26 @@ class PowerGuardTest {
     fun `limits reject resume above block`() {
         PowerGuard.Limits(blockTempC = 45.0, resumeTempC = 46.0)
     }
+
+    @Test
+    fun `refund gives back a throttle slot only if nothing was admitted since`() {
+        val g = PowerGuard()
+        val hot = snap(temp = 41.0)
+        val first = g.admit(hot, 0)
+        assertTrue(first.allowed)
+        val second = g.admit(hot, 1_000)
+        assertFalse(second.allowed) // cooldown from the first
+        g.refund(second) // refusals carry nothing to refund
+        assertFalse(g.admit(hot, 1_000).allowed)
+
+        g.refund(first) // the first never ran
+        val third = g.admit(hot, 2_000)
+        assertTrue(third.allowed)
+        val fourth = g.admit(snap(temp = 30.0), 3_000) // OK level also records a start
+        g.refund(third) // stale: a later admission was recorded, so nothing changes
+        assertFalse(g.admit(hot, 4_000).allowed) // cooldown runs from 3_000
+        g.refund(fourth)
+        assertFalse(g.admit(hot, 4_001).allowed) // back to the cooldown from 2_000
+        assertTrue(g.admit(hot, 22_000).allowed)
+    }
 }

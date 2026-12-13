@@ -37,9 +37,9 @@ class ThrottleRecoverySoakTest {
                 jarvis.sensors.setTemp(temp)
                 jarvis.sensors.nowMs = step * 1000L
 
-                val before = jarvis.model.generations.get()
+                val before = jarvis.fake.generations.get()
                 val res = httpPost("${jarvis.url}/v1/chat/completions", request, CLOSE)
-                val generated = jarvis.model.generations.get() - before
+                val generated = jarvis.fake.generations.get() - before
                 val level = jarvis.guard.lastDecision.level
                 val at = "step $step, ${temp}°C, $level"
 
@@ -87,7 +87,7 @@ class ThrottleRecoverySoakTest {
             assertEquals(cycles, blockedSpells)
             assertFalse(wasBlocked) // ended cool
             assertTrue(refusedHot > 0 && refusedThrottle > 0 && served > 0 && ok > 0)
-            assertEquals(served + ok, jarvis.model.generations.get())
+            assertEquals(served + ok, jarvis.fake.generations.get())
         }
     }
 
