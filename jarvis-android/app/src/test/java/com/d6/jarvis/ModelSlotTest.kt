@@ -246,4 +246,44 @@ class ModelSlotTest {
         s.close()
         assertFalse(s.isLoaded)
     }
+
+    @Test
+    fun `a turn that arrives exactly at the queue timeout never leaks the slot`() = runTest {
+        // The running generation ends at (or around) the instant the waiter's queue wait runs
+        // out. Whatever wins, the waiter either gets the model or gives the permit back: the
+        // slot must never be left permanently busy.
+        for (offset in -3L..3L) {
+            val s = slot(queueMs = 1_000, genMs = 60_000)
+            s.load { FakeModel(1) }
+            val first = async { s.run { delay(1_000 + offset); "first" } }
+            runCurrent()
+            val second = async { runCatching { s.run { "second" } } }
+            advanceUntilIdle()
+            assertEquals("first", first.await())
+            val r = second.await()
+            assertTrue("offset $offset: $r", r.isSuccess || r.exceptionOrNull() is ModelBusyException)
+            assertFalse("offset $offset: slot still busy", s.isBusy)
+            val later = async { runCatching { s.run { "later" } } }
+            advanceTimeBy(500)
+            runCurrent()
+            assertEquals("offset $offset: slot leaked", "later", later.await().getOrNull())
+        }
+    }
+
+    @Test
+    fun `callers cancelled while queued give their turn back`() = runTest {
+        val s = slot(queueMs = 10_000, genMs = 60_000)
+        s.load { FakeModel(1) }
+        val first = async { s.run { delay(1_000); "first" } }
+        runCurrent()
+        val queued = List(20) { launch { s.run { "never" } } }
+        advanceTimeBy(100)
+        queued.forEach { it.cancel() } // e.g. 20 HTTP clients hung up while waiting
+        assertEquals("first", first.await())
+        val next = async { s.run { "next" } }
+        advanceTimeBy(10)
+        runCurrent()
+        assertTrue(next.isCompleted)
+        assertEquals("next", next.await())
+    }
 }

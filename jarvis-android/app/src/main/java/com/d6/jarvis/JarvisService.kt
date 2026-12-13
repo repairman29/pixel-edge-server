@@ -290,6 +290,7 @@ class JarvisService : Service() {
                 diagnostics = ::diagnostics,
                 admitLocal = { powerGuard.admit(deviceSensors.read(), System.currentTimeMillis()) },
                 localBlocked = { !powerDecision().allowsLocalInference },
+                refundLocal = { powerGuard.refund(it) },
                 onLoadModel = {
                     loadLocalModel("via /load-model")
                 }
@@ -597,10 +598,12 @@ class JarvisService : Service() {
         return try {
             llmEngine.generate(prompt)
         } catch (e: ModelBusyException) {
+            powerGuard.refund(admission) // nothing ran: don't spend the throttle cooldown
             "⏳ The local model is busy with another reply. Try again in ${PowerGuard.retryAfterSeconds(e.retryAfterMs)}s."
         } catch (e: ModelTimeoutException) {
             "⏱️ The local model didn't answer within ${e.timeoutMs / 1000}s. Try a shorter message, or `!use gateway`."
         } catch (e: ModelNotLoadedException) {
+            powerGuard.refund(admission)
             BackendRouter.unavailableMessage(preferGateway)
         }
     }

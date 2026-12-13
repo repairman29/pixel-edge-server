@@ -12,7 +12,9 @@ Routes
   GET  /inbound/sms           -> recent inbox via termux-sms-list (alias /sms/inbox)
   POST /inbound/sync          -> push recent inbox to INBOUND_SYNC_URL (sovereign-carrier)
   POST /chat                  -> edge chat / reflex inference
-  POST /v1/chat/completions   -> OpenAI-compatible endpoint for swarm dispatch (pixel-8/ models)
+  POST /v1/chat/completions   -> OpenAI-compatible endpoint for swarm dispatch (pixel-8/ models);
+                                 "stream": true answers as server-sent events (whole reply in
+                                 one chunk, then [DONE]; contracts/gateway_chat.json)
   POST /actuate/sms           -> termux-sms-send
   POST /actuate/camera        -> termux-camera-photo
   POST /actuate/torch         -> termux-torch
@@ -549,6 +551,26 @@ def health_details():
     }
 
 
+def stream_requested(body):
+    """OpenAI's "stream": true / false; null or absent is false. Anything else is a 400: a
+    client sending "stream": "yes" used to get plain JSON it could not parse as events."""
+    value = body.get("stream")
+    if value is None or isinstance(value, bool):
+        return bool(value)
+    raise Invalid("'stream' must be true or false")
+
+
+def completion_chunks(cid, created, model, reply):
+    """The chat.completion.chunk events for a reply that is already complete: the role and the
+    whole text in one delta, then an empty delta with finish_reason "stop"."""
+    base = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model}
+    return [
+        {**base, "choices": [{"index": 0, "delta": {"role": "assistant", "content": reply},
+                              "finish_reason": None}]},
+        {**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+    ]
+
+
 def edge_agent_reply(message):
     """Rule-based fallback when the reflexive model is absent."""
     msg_lower = message.lower().strip()
@@ -713,6 +735,20 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         for k, v in (headers or {}).items():
             self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_sse(self, events):
+        """Server-sent events for "stream": true: each event as `data: <json>`, then [DONE].
+        The whole reply is known before the first byte, so the length is exact and the
+        connection closes after it (HTTP/1.0)."""
+        lines = [f"data: {json.dumps(e)}\n\n" for e in events] + ["data: [DONE]\n\n"]
+        body = "".join(lines).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(body)
 
@@ -948,16 +984,21 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
             return self._send_json(200, {"reply": reply})
 
         if path == "/v1/chat/completions":
+            stream = stream_requested(body)  # checked first: a bad value never costs a model call
             last_prompt = prompt_from_messages(body.get("messages", []))
             reply = query_reflexive_model(last_prompt) or edge_agent_reply(last_prompt)
             model = body.get("model")
             if not isinstance(model, str) or not model or len(model) > 128:
                 model = "pixel-8/edge"
+            created = int(time.time())
+            cid = f"chatcmpl-pixel8-{created}"
+            if stream:
+                return self._send_sse(completion_chunks(cid, created, model, reply))
             p_tok, c_tok = len(last_prompt.split()), len(reply.split())
             return self._send_json(200, {
-                "id": f"chatcmpl-pixel8-{int(time.time())}",
+                "id": cid,
                 "object": "chat.completion",
-                "created": int(time.time()),
+                "created": created,
                 "model": model,
                 "choices": [{
                     "index": 0,

@@ -121,6 +121,19 @@ def live(mod, jarvis, monkeypatch):
         conn.close()
         return status, payload
 
+    def raw(body, authorization, path=GATEWAY_CHAT["chat"]["path"]):
+        """POST with an exact Authorization value (None = no header). -> status, headers, bytes."""
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        headers = {"Content-Type": "application/json"}
+        if authorization is not None:
+            headers[GATEWAY_CHAT["auth"]["header"]] = authorization
+        conn.request("POST", path, body=json.dumps(body).encode(), headers=headers)
+        resp = conn.getresponse()
+        out = resp.status, {k.lower(): v for k, v in resp.getheaders()}, resp.read()
+        conn.close()
+        return out
+
+    request.raw = raw
     yield request
     httpd.shutdown()
     httpd.server_close()
@@ -189,3 +202,102 @@ def test_edgeguard_soak_matches_powerguard(mod):
     g = mod.EdgeGuard()
     levels = [g.evaluate(battery_status(*r))["level"] for r in soak_readings(soak["seed"], soak["steps"])]
     assert soak_summary(levels) == soak["expected"]
+
+
+# --- gateway_chat.json: auth failures --------------------------------------------------------
+
+AUTH = GATEWAY_CHAT["auth"]
+STREAM = GATEWAY_CHAT["streaming"]
+REPLY_CASE = JARVIS_API["cases"][0]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["plain", "stream"])
+@pytest.mark.parametrize("case", [pytest.param(c, id=c["name"]) for c in AUTH["failures"]])
+def test_auth_failures_are_401_json_with_challenge(live, jarvis, case, stream):
+    jarvis.case = REPLY_CASE
+    body = {**GATEWAY_CHAT["request"], STREAM["request_field"]: stream}
+    status, headers, raw = live.raw(body, case["authorization"])
+    assert status == AUTH["unauthorized_status"]
+    assert headers[AUTH["challenge_header"].lower()].startswith(AUTH["challenge_scheme"])
+    assert headers["content-type"].startswith("application/json")  # never an event stream
+    assert AUTH["error_contains"] in json.loads(raw)["error"]
+    assert AUTH["valid_token"].encode() not in raw
+    assert AUTH["valid_token"] not in json.dumps(headers)
+    assert jarvis.requests == []  # rejected before any model call
+
+
+@pytest.mark.parametrize("authorization", AUTH["accepted"])
+def test_accepted_authorization_forms(live, jarvis, authorization):
+    jarvis.case = REPLY_CASE
+    status, _, raw = live.raw(GATEWAY_CHAT["request"], authorization)
+    assert status == 200, raw
+
+
+# --- gateway_chat.json: streaming ------------------------------------------------------------
+
+def parse_sse(raw):
+    """-> (list of decoded JSON events, saw_terminator). Every line must be `data: ...`."""
+    events, done = [], False
+    for block in raw.decode("utf-8").split("\n\n"):
+        if not block:
+            continue
+        assert block.startswith("data: "), block
+        data = block[len("data: "):]
+        assert not done, "event after the terminator"
+        if data == STREAM["terminator"]:
+            done = True
+        else:
+            events.append(json.loads(data))
+    return events, done
+
+
+def assert_stream_contract(raw, headers, expected_content):
+    assert headers["content-type"].startswith(STREAM["content_type"])
+    events, done = parse_sse(raw)
+    assert done and len(events) >= 1
+    for e in events:
+        assert e["object"] == STREAM["chunk_object"]
+        for path in STREAM["required_chunk_paths"]:
+            json_path(e, path)
+    assert len({(e["id"], e["created"], e["model"]) for e in events}) == 1  # one completion
+    assert events[0]["choices"][0]["delta"].get("role") == STREAM["first_delta_role"]
+    content = "".join(e["choices"][0]["delta"].get("content") or "" for e in events)
+    assert content == expected_content
+    assert events[-1]["choices"][0]["finish_reason"] == STREAM["final_finish_reason"]
+    assert all(e["choices"][0]["finish_reason"] is None for e in events[:-1])
+
+
+@pytest.mark.parametrize("case", cases())
+def test_stream_true_is_server_sent_events(live, jarvis, case):
+    jarvis.case = case
+    body = {**GATEWAY_CHAT["request"], STREAM["request_field"]: True}
+    status, headers, raw = live.raw(body, f"Bearer {AUTH['valid_token']}")
+    assert status == 200
+    if case["consumer"] == "use_reply":
+        assert_stream_contract(raw, headers, json_path(case["body"], "choices.0.message.content"))
+    else:
+        events, _ = parse_sse(raw)
+        assert_stream_contract(raw, headers, events[0]["choices"][0]["delta"]["content"])
+        assert "acknowledged" in events[0]["choices"][0]["delta"]["content"]
+
+
+@pytest.mark.parametrize("value", STREAM["plain_values"] + ["absent"])
+def test_stream_false_null_or_absent_is_plain_json(live, jarvis, value):
+    jarvis.case = REPLY_CASE
+    body = dict(GATEWAY_CHAT["request"])
+    if value != "absent":
+        body[STREAM["request_field"]] = value
+    status, headers, raw = live.raw(body, f"Bearer {AUTH['valid_token']}")
+    assert status == 200 and headers["content-type"].startswith("application/json")
+    assert_chat_shape(json.loads(raw))
+
+
+@pytest.mark.parametrize("value", STREAM["invalid_values"], ids=lambda v: json.dumps(v))
+def test_invalid_stream_value_is_400_without_a_model_call(live, jarvis, value):
+    jarvis.case = REPLY_CASE
+    body = {**GATEWAY_CHAT["request"], STREAM["request_field"]: value}
+    status, headers, raw = live.raw(body, f"Bearer {AUTH['valid_token']}")
+    assert status == STREAM["invalid_status"]
+    assert headers["content-type"].startswith("application/json")
+    assert "stream" in json.loads(raw)["error"]
+    assert jarvis.requests == []

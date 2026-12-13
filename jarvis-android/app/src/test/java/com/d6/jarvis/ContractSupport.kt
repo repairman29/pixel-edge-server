@@ -69,10 +69,12 @@ class FakeSensors(@Volatile var snapshot: DeviceSnapshot = DeviceSnapshot(batter
 
 /** A real HttpApiServer (NanoHTTPD on a free loopback port) wired the way JarvisService does it. */
 class JarvisUnderTest(
-    val model: FakeModel = FakeModel(),
+    val model: LocalModel = FakeModel(),
     val guard: PowerGuard = PowerGuard(),
-    val sensors: FakeSensors = FakeSensors()
+    val sensors: FakeSensors = FakeSensors(),
+    maxConnections: Int = BoundedAsyncRunner.DEFAULT_MAX_CONNECTIONS
 ) : AutoCloseable {
+    val fake: FakeModel get() = model as FakeModel
     val admissions = AtomicInteger()
     val port = freePort()
     val url = "http://127.0.0.1:$port"
@@ -82,8 +84,11 @@ class JarvisUnderTest(
             admissions.incrementAndGet()
             guard.admit(sensors.snapshot, sensors.nowMs)
         },
-        localBlocked = { !guard.evaluate(sensors.snapshot).allowsLocalInference }
+        localBlocked = { !guard.evaluate(sensors.snapshot).allowsLocalInference },
+        refundLocal = { guard.refund(it) },
+        maxConnections = maxConnections
     ).also { it.start(5_000, true) }
+    val connections: BoundedAsyncRunner get() = server.connections
 
     override fun close() = server.stop()
 }

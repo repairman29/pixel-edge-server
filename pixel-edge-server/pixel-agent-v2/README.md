@@ -44,6 +44,9 @@ then `POST /v1/chat/completions` (last message is the prompt). It answers in the
 `chat.completion` shape, 400 when there is no message text, and 502 with an `error` object when
 neither Jarvis nor the HF fallback answers, so the app falls back to its own local model. The
 request and response are pinned in [`contracts/gateway_chat.json`](../../contracts/README.md).
+`"stream": true` gets server-sent events (`text/event-stream`): the whole reply in one
+`chat.completion.chunk`, a final chunk with `finish_reason: "stop"`, then `data: [DONE]`. Both
+gateways do this. Any other `stream` value is a 400, and errors stay plain JSON.
 
 ## Config (on device)
 
